@@ -565,11 +565,12 @@ static void motor_speed_thread_fn(void *p1, void *p2, void *p3)
 				s_cal_samples = 0;
 
 				if (g_cal_step_idx >= total_cal_steps) {
-					/* Extrapolate/fill remaining points up to 100% if cal_start < 100 */
-					for (uint32_t i = point_idx + 1; i < AIR_CAL_POINTS; i++) {
+					/* Extrapolate/fill remaining points above cal_start up to 100% if cal_start < 100 */
+					uint32_t start_idx = (cal_start - AIR_CAL_MIN_PCT) / AIR_CAL_STEP_PCT;
+					for (uint32_t i = start_idx + 1; i < AIR_CAL_POINTS; i++) {
 						target_cal->pts[i].pwm_pct = AIR_CAL_MIN_PCT + i * AIR_CAL_STEP_PCT;
-						target_cal->pts[i].rpm = target_cal->pts[point_idx].rpm;
-						target_cal->pts[i].power = target_cal->pts[point_idx].power;
+						target_cal->pts[i].rpm = target_cal->pts[start_idx].rpm;
+						target_cal->pts[i].power = target_cal->pts[start_idx].power;
 					}
 					target_cal->valid = true;
 					air_cal_compute_max_rpm(target_cal);
@@ -2312,8 +2313,8 @@ static const char INDEX_HTML[] =
 "const x=px(p.pwm),y=pyP(pdnTh);"
 "if(i===0)ctx.moveTo(x,y);else ctx.lineTo(x,y);"
 "});ctx.stroke();ctx.setLineDash([]);"
-"ctx.font='11px sans-serif';ctx.fillStyle='#4fc3f7';ctx.fillText('&bull; Air RPM',px(10),18);"
-"ctx.fillStyle='#ffb74d';ctx.fillText('&bull; Air Power (mW)',px(28),18);"
+"ctx.font='11px sans-serif';ctx.fillStyle='#4fc3f7';ctx.fillText('\u2022 Air RPM',px(10),18);"
+"ctx.fillStyle='#ffb74d';ctx.fillText('\u2022 Air Power (mW)',px(28),18);"
 "if(calData.water_valid){ctx.fillStyle='#0288d1';ctx.fillText('--- Water RPM',px(48),18);ctx.fillStyle='#f57c00';ctx.fillText('--- Water Power',px(66),18);}"
 "ctx.fillStyle='#e53935';ctx.fillText('--- Decrease Thresh',px(82),18);"
 "if(typeof pts!=='undefined'&&window.lastLive){const lp=window.lastLive;ctx.fillStyle='#66bb6a';ctx.beginPath();ctx.arc(px(lp.pwm),pyR(lp.rpm),5,0,Math.PI*2);ctx.fill();ctx.fillStyle='#ef5350';ctx.beginPath();ctx.arc(px(lp.pwm),pyP(lp.pwr),5,0,Math.PI*2);ctx.fill();}"
