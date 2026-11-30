@@ -215,6 +215,7 @@ static closed_loop_ctrl_t g_closed_loop_cfg = {
 	.cal_rpm_shift_pct = DEFAULT_CL_CAL_RPM_SHIFT,
 	.cal_pwr_shift_pct = DEFAULT_CL_CAL_PWR_SHIFT,
 	.rpm_drop_pct = DEFAULT_CL_RPM_DROP_PCT,
+	.dead_detect_sec = DEFAULT_CL_DEAD_DETECT_SEC,
 	.stage_total_sec = DEFAULT_CL_STAGE_TOTAL_SEC,
 	.cutoff_sec = DEFAULT_CL_CUTOFF_SEC,
 };
@@ -613,33 +614,22 @@ static void motor_speed_thread_fn(void *p1, void *p2, void *p3)
 				printk("[Thread 1] Closed-Loop cycle started at %u%% (settle %d ms)\n",
 				       s_cl_pwm, CONFIG_APP_OP_SETTLE_MS);
 			} else if (cycle_reset) {
-				/* Cycle wrapped at stage_total_sec */
-				if (stage_tot == cutoff) {
-					/* "resets pwm to Start PWM % if equals to cut off seconds, and the pwm is not dragged to 0%" */
-					if (s_cl_pwm > 0U) {
-						s_cl_pwm = g_closed_loop_cfg.start_pwm_pct;
-						s_cl_settle_until_ms = current_time_ms + (int64_t)CONFIG_APP_OP_SETTLE_MS;
-						s_cl_last_check_ms = s_cl_settle_until_ms;
-						s_cl_state = PROFILE_STAGE_LOW; /* Settle */
-						printk("[Thread 1] Closed-Loop cycle reset at %us -> Start PWM %u%%\n",
-						       stage_tot, s_cl_pwm);
-					}
-				} else {
-					/* Normal new cycle restart */
-					s_cl_pwm = g_closed_loop_cfg.start_pwm_pct;
-					s_cl_settle_until_ms = current_time_ms + (int64_t)CONFIG_APP_OP_SETTLE_MS;
-					s_cl_last_check_ms = s_cl_settle_until_ms;
-					s_cl_state = PROFILE_STAGE_LOW; /* Settle */
-					printk("[Thread 1] Closed-Loop new cycle -> Start PWM %u%%\n", s_cl_pwm);
-				}
+				/* Cycle wrapped at stage_total_sec: always reset PWM to Start PWM % */
+				s_cl_pwm = g_closed_loop_cfg.start_pwm_pct;
+				s_cl_settle_until_ms = current_time_ms + (int64_t)CONFIG_APP_OP_SETTLE_MS;
+				s_cl_last_check_ms = s_cl_settle_until_ms;
+				s_cl_state = PROFILE_STAGE_LOW; /* Settle */
+				printk("[Thread 1] Closed-Loop new cycle -> Start PWM %u%%\n", s_cl_pwm);
 			}
 
-			/* Cutoff check: if cutoff_sec < stage_total_sec and prof_elapsed >= cutoff_sec */
-			if (cutoff < stage_tot && prof_elapsed >= cutoff) {
+			/* Cutoff check: cutoff_sec counts after dead_detect_sec */
+			uint16_t cutoff_at = (uint16_t)g_closed_loop_cfg.dead_detect_sec + cutoff;
+			if (cutoff_at < stage_tot && prof_elapsed >= cutoff_at) {
 				s_cl_pwm = 0U;
 				s_cl_state = PROFILE_STAGE_DROP;
 			} else if (s_cl_pwm > 0U) {
-				bool in_settle = (current_time_ms < s_cl_settle_until_ms);
+				bool in_dead_time = (prof_elapsed < (uint16_t)g_closed_loop_cfg.dead_detect_sec);
+				bool in_settle = (current_time_ms < s_cl_settle_until_ms) || in_dead_time;
 				if (!in_settle) {
 					uint32_t base_rpm = 0, base_pwr_mw = 0;
 					if (air_cal_lookup(s_cl_pwm, &base_rpm, &base_pwr_mw) && base_pwr_mw > 0U) {
@@ -2052,8 +2042,7 @@ static const char INDEX_HTML[] =
 "let isMotorRunning=false;"
 "function updateStartStopButtons(running){"
 "isMotorRunning=running;"
-"const b1=document.getElementById('btn-toggle-run');if(b1){b1.innerText=running?'&#x23F9; Stop (0%)':'&#x25B6; Start';b1.style.background=running?'#c62828':'#2e7d32';}"
-"const b2=document.getElementById('btn-toggle-cl');if(b2){b2.innerText=running?'&#x23F9; Stop Closed-Loop':'&#x25B6; Run Closed-Loop';b2.style.background=running?'#c62828':'#2e7d32';}"
+"const b1=document.getElementById('btn-toggle-run');if(b1){b1.innerHTML=running?'&#x23F9; Stop (0%)':'&#x25B6; Start';b1.style.background=running?'#c62828':'#2e7d32';}"
 "}"
 "function toggleProfile(){if(isMotorRunning)stopProfile();else startProfile();}"
 "function startProfile(){"
@@ -2111,29 +2100,30 @@ static const char INDEX_HTML[] =
 "window.lastLive={pwm:d.cl_ok?d.pwm:(lp.pwm||0),rpm:d.cl_ok?d.cl_rpm:(lp.rpm||0),pwr:d.cl_ok?d.cl_pwr:Math.round((lp.volt||0)*Math.max(0,lp.curr||0))};"
 "const de=document.getElementById('cl-diff');if(de){if(d.cl_ok){const fp=d.cl_dp/10,fr=d.cl_dr/10;de.innerText='| Live Diff: Power '+(fp>=0?'+':'')+fp.toFixed(1)+'% | RPM '+(fr>=0?'+':'')+fr.toFixed(1)+'% | Power '+d.cl_pwr+'/'+d.cl_bpwr+' mW | RPM '+d.cl_rpm+'/'+d.cl_brpm+' (live/air)';}else{de.innerText='| Live Diff: n/a';}}"
 "if(typeof drawCalChart==='function')drawCalChart();"
-"document.getElementById('v-rpm').innerText=d.rpm;"
-"document.getElementById('v-temp').innerText=d.temp;"
-"document.getElementById('v-volt').innerText=d.volt;"
-"document.getElementById('v-curr').innerText=d.curr;"
-"if(d.pwm!==undefined)document.getElementById('v-pwm').innerText=d.pwm;"
+"if(typeof drawStageTimeline==='function')drawStageTimeline(d.stage>0?d.prof_sec:-1);"
+"const sI=(id,v)=>{const el=document.getElementById(id);if(el&&v!==undefined)el.innerText=v;};"
+"sI('v-rpm',d.rpm);"
+"sI('v-volt',d.volt);"
+"sI('v-curr',d.curr);"
+"sI('v-pwm',d.pwm);"
 "if(d.stage!==undefined){"
 "const stNames=['Idle','Settle / Testing','Increasing','Holding Steady','Decreasing'];"
 "const stColors=['#aaa','#4fc3f7','#81c784','#ffb74d','#ef5350'];"
 "const sName=stNames[d.stage]||('Stage '+d.stage);"
 "const elS=document.getElementById('v-stage');"
-"elS.innerText=sName;elS.style.color=stColors[d.stage]||'#fff';"
+"if(elS){elS.innerText=sName;elS.style.color=stColors[d.stage]||'#fff';}"
 "if(d.stage>0){"
 "updateStartStopButtons(true);"
-"document.getElementById('v-sec').innerText=(d.prof_sec||0)+'s';"
-"document.getElementById('v-tot').innerText='/ '+(d.prof_tot||0)+' s';"
-"document.getElementById('prof-status').innerHTML='<b style=\"color:'+(stColors[d.stage]||'#81c784')+'\">Loop Active &bull; '+sName+' ('+d.pwm+'% PWM) &bull; '+(d.prof_sec||0)+'s / '+(d.prof_tot||0)+'s</b>';"
-"drawCurve(d.prof_sec);"
+"sI('v-sec',(d.prof_sec||0)+'s');"
+"sI('v-tot','/ '+(d.prof_tot||0)+' s');"
+"const ps=document.getElementById('prof-status');if(ps)ps.innerHTML='<b style=\"color:'+(stColors[d.stage]||'#81c784')+'\">Loop Active &bull; '+sName+' ('+d.pwm+'% PWM) &bull; '+(d.prof_sec||0)+'s / '+(d.prof_tot||0)+'s</b>';"
+"if(typeof drawCurve==='function')drawCurve(d.prof_sec);"
 "}else{"
 "updateStartStopButtons(false);"
-"document.getElementById('v-sec').innerText='--';"
-"document.getElementById('v-tot').innerText='/ -- s';"
-"document.getElementById('prof-status').innerText='Status: Idle ('+d.pwm+'% PWM)';"
-"drawCurve(-1);"
+"sI('v-sec','--');"
+"sI('v-tot','/ -- s');"
+"const ps=document.getElementById('prof-status');if(ps)ps.innerText='Status: Idle ('+d.pwm+'% PWM)';"
+"if(typeof drawCurve==='function')drawCurve(-1);"
 "}"
 "}"
 "if(d.clients!==undefined)document.getElementById('badge-sse').innerText='SSE: '+d.clients+' Client'+(d.clients===1?'':'s');"
@@ -2211,13 +2201,13 @@ static const char INDEX_HTML[] =
 "+'<div style=\"display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:10px\">'"
 "+'<button class=\"btn\" onclick=\"startAirCal()\">Run Air Cal (Format SD)</button>'"
 "+'<button class=\"btn\" style=\"background:#0288d1\" onclick=\"startWaterCal()\">Run Water Cal (Optional)</button>'"
-"+'<button id=\"btn-toggle-cl\" class=\"btn\" style=\"background:#2e7d32\" onclick=\"toggleProfile()\">&#x25B6; Run Closed-Loop</button>'"
 "+'<span id=\"cl-badge\" class=\"badge\">Air Cal: --</span>'"
 "+'<span id=\"water-badge\" class=\"badge\">Water Cal: --</span>'"
 "+'<span id=\"cal-stat\" style=\"color:#aaa;font-size:13px\">Loading...</span>'"
 "+'<span id=\"cl-diff\" style=\"color:#4fc3f7;font-size:13px;font-weight:bold\"></span></div>'"
+"+'<canvas id=\"stageTimeline\" width=\"1280\" height=\"72\" style=\"width:100%;height:72px;background:#1a1a1a;border-radius:6px;margin-bottom:10px\"></canvas>'"
 "+'<canvas id=\"calChart\" width=\"1280\" height=\"800\" style=\"width:100%;height:620px;background:#1a1a1a;border-radius:6px;margin-bottom:10px\"></canvas>'"
-"+'<div style=\"display:grid;grid-template-columns:repeat(5,1fr);gap:8px;font-size:12px\">'"
+"+'<div style=\"display:grid;grid-template-columns:repeat(6,1fr);gap:8px;font-size:12px\">'"
 "+'<style>.cl-in{width:100%;box-sizing:border-box;margin-top:2px;}</style>'"
 "+'<label>Start PWM %<input class=\"cl-in\" id=\"cl-spwm\" type=\"number\" min=\"10\" max=\"100\"></label>'"
 "+'<label>Lower Speed Clip %<input class=\"cl-in\" id=\"cl-clip\" type=\"number\" min=\"0\" max=\"100\"></label>'"
@@ -2227,6 +2217,7 @@ static const char INDEX_HTML[] =
 "+'<label>RPM Shift %<input class=\"cl-in\" id=\"cl-rsh\" type=\"number\" min=\"-50\" max=\"50\"></label>'"
 "+'<label>Power Shift %<input class=\"cl-in\" id=\"cl-psh\" type=\"number\" min=\"-50\" max=\"50\"></label>'"
 "+'<label>RPM Drop %<input class=\"cl-in\" id=\"cl-rdp\" type=\"number\" min=\"0\" max=\"50\"></label>'"
+"+'<label>Dead Detect (s)<input class=\"cl-in\" id=\"cl-ddet\" type=\"number\" min=\"0\" max=\"300\"></label>'"
 "+'<label>Stage Total (s)<input class=\"cl-in\" id=\"cl-stot\" type=\"number\" min=\"1\" max=\"3600\"></label>'"
 "+'<label>Cutoff (s)<input class=\"cl-in\" id=\"cl-scut\" type=\"number\" min=\"1\" max=\"3600\"></label>'"
 "+'</div><button class=\"btn\" style=\"margin-top:8px\" onclick=\"saveCL()\">Apply Closed-Loop</button>';"
@@ -2238,6 +2229,10 @@ static const char INDEX_HTML[] =
 "function startAirCal(){if(!confirm('Format SD card and run air calibration (Start PWM -> 10%)?'))return;fetch('/api/cal_start?type=air').then(()=>pollCal());}"
 "function startWaterCal(){if(!confirm('Run water calibration (Start PWM -> 10%) without formatting SD?'))return;fetch('/api/cal_start?type=water').then(()=>pollCal());}"
 "function saveCL(){"
+"const ddet=parseInt(document.getElementById('cl-ddet').value)||0;"
+"const scut=parseInt(document.getElementById('cl-scut').value)||1;"
+"let stot=parseInt(document.getElementById('cl-stot').value)||1;"
+"if(stot<scut+ddet){stot=scut+ddet;document.getElementById('cl-stot').value=stot;}"
 "const q='start_pwm_pct='+document.getElementById('cl-spwm').value"
 "+'&lower_clip_pct='+document.getElementById('cl-clip').value"
 "+'&check_sec='+document.getElementById('cl-csec').value"
@@ -2246,9 +2241,31 @@ static const char INDEX_HTML[] =
 "+'&cal_rpm_shift_pct='+document.getElementById('cl-rsh').value"
 "+'&cal_pwr_shift_pct='+document.getElementById('cl-psh').value"
 "+'&rpm_drop_pct='+document.getElementById('cl-rdp').value"
-"+'&stage_total_sec='+document.getElementById('cl-stot').value"
-"+'&cutoff_sec='+document.getElementById('cl-scut').value;"
+"+'&dead_detect_sec='+ddet"
+"+'&stage_total_sec='+stot"
+"+'&cutoff_sec='+scut;"
 "fetch('/api/closed_loop?'+q).then(()=>pollCal());"
+"}"
+"let lastProfSec=-1;"
+"function drawStageTimeline(curSec){"
+"if(curSec!==undefined)lastProfSec=curSec;"
+"const c=document.getElementById('stageTimeline');if(!c||!calData||!calData.cl)return;"
+"const ctx=c.getContext('2d');const W=c.width,H=c.height;"
+"ctx.clearRect(0,0,W,H);ctx.fillStyle='#1a1a1a';ctx.fillRect(0,0,W,H);"
+"const cl=calData.cl,tot=Math.max(1,cl.stage_total_sec||90),dd=Math.max(0,cl.dead_detect_sec||0),cut=Math.max(0,cl.cutoff_sec||0);"
+"const cutAt=Math.min(tot,dd+cut),pad=24,bw=W-pad*2,y0=28,bh=24;"
+"const x0=pad,x1=pad+(dd/tot)*bw,x2=pad+(cutAt/tot)*bw,x3=pad+bw;"
+"ctx.fillStyle='#ccc';ctx.font='bold 12px sans-serif';ctx.textAlign='center';"
+"ctx.fillText('Stage Total: '+tot+'s',pad+bw/2,18);"
+"if(dd>0){ctx.fillStyle='rgba(79,195,247,0.35)';ctx.fillRect(x0,y0,x1-x0,bh);ctx.strokeStyle='#4fc3f7';ctx.strokeRect(x0,y0,x1-x0,bh);ctx.fillStyle='#4fc3f7';ctx.fillText('Dead Detect ('+dd+'s)',(x0+x1)/2,y0+16);}"
+"if(cutAt>dd){ctx.fillStyle='rgba(129,199,132,0.35)';ctx.fillRect(x1,y0,x2-x1,bh);ctx.strokeStyle='#81c784';ctx.strokeRect(x1,y0,x2-x1,bh);ctx.fillStyle='#81c784';ctx.fillText('Active / Cutoff ('+cut+'s)',(x1+x2)/2,y0+16);}"
+"if(tot>cutAt){ctx.fillStyle='rgba(239,83,80,0.3)';ctx.fillRect(x2,y0,x3-x2,bh);ctx.strokeStyle='#ef5350';ctx.strokeRect(x2,y0,x3-x2,bh);ctx.fillStyle='#ef5350';ctx.fillText('Off ('+(tot-cutAt)+'s)',(x2+x3)/2,y0+16);}"
+"ctx.fillStyle='#888';ctx.font='11px sans-serif';ctx.textAlign='left';ctx.fillText('0s',x0,H-5);"
+"if(dd>0){ctx.textAlign='center';ctx.fillText(dd+'s',x1,H-5);}"
+"if(cutAt>dd&&cutAt<tot){ctx.textAlign='center';ctx.fillText(cutAt+'s',x2,H-5);}"
+"ctx.textAlign='right';ctx.fillText(tot+'s',x3,H-5);"
+"if(lastProfSec>=0&&lastProfSec<=tot){const xc=pad+(lastProfSec/tot)*bw;ctx.strokeStyle='#ffeb3b';ctx.lineWidth=2;ctx.beginPath();ctx.moveTo(xc,y0-4);ctx.lineTo(xc,y0+bh+4);ctx.stroke();ctx.lineWidth=1;}"
+"ctx.textAlign='left';"
 "}"
 "function drawCalChart(){"
 "const c=document.getElementById('calChart');if(!c||!calData)return;const ctx=c.getContext('2d');const W=c.width,H=c.height;"
@@ -2324,10 +2341,12 @@ static const char INDEX_HTML[] =
 "document.getElementById('cl-rsh').value=d.cl.cal_rpm_shift_pct;"
 "document.getElementById('cl-psh').value=d.cl.cal_pwr_shift_pct;"
 "document.getElementById('cl-rdp').value=d.cl.rpm_drop_pct;"
+"document.getElementById('cl-ddet').value=d.cl.dead_detect_sec!==undefined?d.cl.dead_detect_sec:5;"
 "document.getElementById('cl-stot').value=d.cl.stage_total_sec;"
 "document.getElementById('cl-scut').value=d.cl.cutoff_sec;"
 "}"
 "drawCalChart();"
+"drawStageTimeline();"
 "}).catch(()=>{});"
 "}"
 "pollCal();setInterval(pollCal,2000);"
@@ -3107,7 +3126,7 @@ static void wifi_http_thread_fn(void *p1, void *p2, void *p3)
 						"\"step\":%u,\"total_steps\":%u,\"max_rpm_103_ceil\":%u,"
 						"\"cl\":{\"start_pwm_pct\":%u,\"lower_clip_pct\":%u,\"check_sec\":%u,"
 						"\"gain_down_pct\":%u,\"dn_thresh_pct\":%d,\"cal_rpm_shift_pct\":%d,"
-						"\"cal_pwr_shift_pct\":%d,\"rpm_drop_pct\":%u,\"stage_total_sec\":%u,\"cutoff_sec\":%u},"
+						"\"cal_pwr_shift_pct\":%d,\"rpm_drop_pct\":%u,\"dead_detect_sec\":%u,\"stage_total_sec\":%u,\"cutoff_sec\":%u},"
 						"\"points\":[",
 						g_air_cal.valid ? "true" : "false",
 						g_air_cal_active ? "true" : "false",
@@ -3118,6 +3137,7 @@ static void wifi_http_thread_fn(void *p1, void *p2, void *p3)
 						g_closed_loop_cfg.check_sec, g_closed_loop_cfg.gain_down_pct,
 						g_closed_loop_cfg.dn_thresh_pct, g_closed_loop_cfg.cal_rpm_shift_pct,
 						g_closed_loop_cfg.cal_pwr_shift_pct, g_closed_loop_cfg.rpm_drop_pct,
+						g_closed_loop_cfg.dead_detect_sec,
 						g_closed_loop_cfg.stage_total_sec, g_closed_loop_cfg.cutoff_sec);
 					for (int i = 0; i < AIR_CAL_POINTS && pos < (int)sizeof(cal_json) - 128; i++) {
 						pos += snprintf(cal_json + pos, sizeof(cal_json) - pos,
@@ -3139,8 +3159,12 @@ static void wifi_http_thread_fn(void *p1, void *p2, void *p3)
 					g_closed_loop_cfg.cal_rpm_shift_pct = (int8_t)get_query_param_int(rx_buf, "cal_rpm_shift_pct", g_closed_loop_cfg.cal_rpm_shift_pct);
 					g_closed_loop_cfg.cal_pwr_shift_pct = (int8_t)get_query_param_int(rx_buf, "cal_pwr_shift_pct", g_closed_loop_cfg.cal_pwr_shift_pct);
 					g_closed_loop_cfg.rpm_drop_pct = (uint8_t)get_query_param_int(rx_buf, "rpm_drop_pct", g_closed_loop_cfg.rpm_drop_pct);
+					g_closed_loop_cfg.dead_detect_sec = (uint8_t)get_query_param_int(rx_buf, "dead_detect_sec", g_closed_loop_cfg.dead_detect_sec);
 					g_closed_loop_cfg.stage_total_sec = (uint16_t)get_query_param_int(rx_buf, "stage_total_sec", g_closed_loop_cfg.stage_total_sec);
 					g_closed_loop_cfg.cutoff_sec = (uint16_t)get_query_param_int(rx_buf, "cutoff_sec", g_closed_loop_cfg.cutoff_sec);
+					if (g_closed_loop_cfg.stage_total_sec < (uint16_t)g_closed_loop_cfg.cutoff_sec + (uint16_t)g_closed_loop_cfg.dead_detect_sec) {
+						g_closed_loop_cfg.stage_total_sec = (uint16_t)g_closed_loop_cfg.cutoff_sec + (uint16_t)g_closed_loop_cfg.dead_detect_sec;
+					}
 					const char *res = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"status\":\"ok\"}";
 					send_all(client_fd, res, strlen(res));
 					close(client_fd);

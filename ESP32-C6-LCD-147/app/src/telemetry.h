@@ -138,16 +138,17 @@ typedef struct {
 
 typedef cal_data_t air_cal_data_t;
 
-#define DEFAULT_CL_START_PWM_PCT    70
+#define DEFAULT_CL_START_PWM_PCT    80
 #define DEFAULT_CL_LOWER_CLIP_PCT   25
-#define DEFAULT_CL_CHECK_SEC        2
+#define DEFAULT_CL_CHECK_SEC        5
 #define DEFAULT_CL_GAIN_DOWN_PCT    5
 #define DEFAULT_CL_DN_THRESH_PCT    25
 #define DEFAULT_CL_CAL_RPM_SHIFT    0
 #define DEFAULT_CL_CAL_PWR_SHIFT    0
 #define DEFAULT_CL_RPM_DROP_PCT     3
+#define DEFAULT_CL_DEAD_DETECT_SEC  15
 #define DEFAULT_CL_STAGE_TOTAL_SEC  90
-#define DEFAULT_CL_CUTOFF_SEC       90
+#define DEFAULT_CL_CUTOFF_SEC       45
 
 typedef struct {
 	uint8_t  start_pwm_pct;    /* initial test PWM at start of cycle (default 70%) */
@@ -158,6 +159,7 @@ typedef struct {
 	int8_t   cal_rpm_shift_pct;/* motor degradation RPM shift % */
 	int8_t   cal_pwr_shift_pct;/* motor degradation Power shift % */
 	uint8_t  rpm_drop_pct;     /* RPM must be this % below baseline to count as water */
+	uint8_t  dead_detect_sec;  /* seconds at start of cycle before detecting water/dry-run (default 5s) */
 	uint16_t stage_total_sec;  /* total cycle seconds before reset (default 90s) */
 	uint16_t cutoff_sec;       /* cut off motor to 0% after this many seconds (default 90s) */
 } closed_loop_ctrl_t;
