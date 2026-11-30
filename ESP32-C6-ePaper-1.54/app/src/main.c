@@ -546,15 +546,27 @@ static void handle_http_client(int client_fd)
 
 		if (total_written >= content_len) {
 			/* Final flush */
-			flash_img_buffered_write(&flash_ctx, NULL, 0, true);
-			LOG_INF("[OTA] Successfully flashed %d bytes to secondary slot! Requesting upgrade...", total_written);
-			boot_request_upgrade(BOOT_UPGRADE_PERMANENT);
-			const char ok_resp[] = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK";
-			send_all(client_fd, ok_resp, strlen(ok_resp));
-			k_msleep(500);
+			err = flash_img_buffered_write(&flash_ctx, NULL, 0, true);
+			if (err < 0) {
+				LOG_ERR("[OTA] Final flush failed: %d", err);
+			} else {
+				err = boot_request_upgrade(BOOT_UPGRADE_TEST);
+				if (err < 0) {
+					LOG_ERR("[OTA] boot_request_upgrade failed: %d", err);
+				}
+			}
+			if (err == 0) {
+				LOG_INF("[OTA] Successfully flashed %d bytes to slot1! Rebooting...", total_written);
+				const char ok_resp[] = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK";
+				send_all(client_fd, ok_resp, strlen(ok_resp));
+				k_msleep(800);
+				close(client_fd);
+				sys_reboot(SYS_REBOOT_COLD);
+				return;
+			}
+			const char err_resp[] = "HTTP/1.1 500 Internal Error\r\nContent-Length: 18\r\nConnection: close\r\n\r\nOTA Upgrade Failed";
+			send_all(client_fd, err_resp, strlen(err_resp));
 			close(client_fd);
-			LOG_INF("[OTA] Rebooting system into new firmware...");
-			sys_reboot(SYS_REBOOT_COLD);
 			return;
 		} else {
 			LOG_ERR("[OTA] Flash aborted or incomplete: %d/%d", total_written, content_len);
