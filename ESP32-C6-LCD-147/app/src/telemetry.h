@@ -104,7 +104,7 @@ typedef struct {
 #define DEFAULT_CL_RPM_DROP_PCT     3
 #define DEFAULT_CL_DEAD_DETECT_SEC  120
 #define DEFAULT_CL_STAGE_TOTAL_SEC  600
-#define DEFAULT_CL_CUTOFF_SEC       180
+#define DEFAULT_CL_CUTOFF_SEC       360
 
 typedef struct {
 	uint8_t  start_pwm_pct;    /* initial test PWM at start of cycle (default 70%) */

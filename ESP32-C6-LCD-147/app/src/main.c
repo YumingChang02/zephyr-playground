@@ -102,7 +102,7 @@
 #define PWM_MOTOR_NODE  DT_ALIAS(motor_pwm)
 #define FG_PIN_NODE     DT_ALIAS(fg_pin)
 #define LCD_BL_PWM_NODE DT_ALIAS(lcd_bl_pwm)
-#define LCD_BL_PCT      30
+#define LCD_BL_PCT      10
 
 static const struct pwm_dt_spec pwm_motor  = PWM_DT_SPEC_GET(PWM_MOTOR_NODE);
 static const struct pwm_dt_spec pwm_lcd_bl = PWM_DT_SPEC_GET(LCD_BL_PWM_NODE);

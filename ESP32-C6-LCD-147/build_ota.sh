@@ -12,6 +12,10 @@ if [[ -z "${ZEPHYR_BASE:-}" && -d "${REPO_ROOT}/zephyrproject/zephyr" ]]; then
 	export ZEPHYR_BASE="${REPO_ROOT}/zephyrproject/zephyr"
 fi
 
+if [[ -d "${REPO_ROOT}/.venv/bin" ]]; then
+	export PATH="${REPO_ROOT}/.venv/bin:${PATH}"
+fi
+
 if command -v west >/dev/null 2>&1; then
 	WEST_CMD=(west)
 elif [[ -x "${REPO_ROOT}/.venv/bin/west" ]]; then
