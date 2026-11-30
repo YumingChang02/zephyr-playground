@@ -50,6 +50,10 @@ LOG_MODULE_REGISTER(main, LOG_LEVEL_INF);
 #define AP_SSID         "ESP32-ePaper-QR"
 #define AP_IP_STR       "192.168.4.1"
 #define AP_NETMASK_STR  "255.255.255.0"
+#ifndef APP_GIT_HASH
+#define APP_GIT_HASH "unknown"
+#endif
+
 #define HTTP_PORT       80
 #define INACTIVITY_TIMEOUT_SEC 180 /* 3 minutes inactivity timeout */
 #define WAKEUP_PIN      GPIO_NUM_2  /* Onboard PWR button */
@@ -64,6 +68,7 @@ static const struct gpio_dt_spec pwr_btn = GPIO_DT_SPEC_GET(PWR_BTN_NODE, gpios)
 
 static struct k_work_delayable pwr_btn_work;
 static int pwr_btn_press_count = 0;
+static int64_t sleep_deadline_ms = 0;
 
 static void pwr_btn_work_handler(struct k_work *work)
 {
@@ -356,6 +361,7 @@ static const char HTML_PART2[] =
 "<input type='file' id='otaFile' accept='.bin' style='margin-bottom:12px;font-size:13px;width:100%;'>"
 "<button class='btn' id='otaBtn' style='background:#f2994a;margin-top:0;' onclick='uploadOTA()'>Flash Firmware OTA</button>"
 "<div id='otaStatus' style='font-size:13px;margin-top:10px;text-align:center;font-weight:600;'></div>"
+"<div style='font-size:11px;color:#888;text-align:center;margin-top:14px'>FW: " APP_GIT_HASH " &bull; Built " __DATE__ " " __TIME__ "</div>"
 "</div>"
 "<div id='modal' class='modal'>"
 "<div class='modal-card'>"
@@ -417,6 +423,17 @@ static const char HTML_PART2[] =
 " };"
 " xhr.send(file);"
 "}"
+"(function(){"
+" var el=document.getElementById('sleepSec'),b=document.getElementById('sleepBadge');"
+" if(!el)return;"
+" var s=parseInt(el.innerText,10)||0;"
+" function fmt(n){var m=Math.floor(n/60),r=n%60;return m+':'+(r<10?'0':'')+r;}"
+" el.innerText=fmt(s);"
+" var tm=setInterval(function(){"
+"  if(s>0){s--;el.innerText=fmt(s);}"
+"  else{clearInterval(tm);if(b)b.innerText='Entering deep sleep...';}"
+" },1000);"
+"})();"
 "</script></body></html>";
 
 static const char SUCCESS_RESP[] =
@@ -564,16 +581,16 @@ static void handle_http_client(int client_fd)
 		}
 		send_all(client_fd, SUCCESS_RESP, strlen(SUCCESS_RESP));
 	} else if (strncmp(buffer, "GET ", 4) == 0) {
-		/* Windows NCSI probe: /connecttest.txt or /ncsi.txt */
-		if (strstr(buffer, "connecttest.txt") || strstr(buffer, "ncsi.txt")) {
-			LOG_INF("Handling Windows NCSI active probe (200 OK)");
-			const char ncsi_resp[] =
-				"HTTP/1.1 200 OK\r\n"
-				"Content-Type: text/plain\r\n"
-				"Content-Length: 21\r\n"
-				"Connection: close\r\n\r\n"
-				"Microsoft Connect Test";
-			send_all(client_fd, ncsi_resp, strlen(ncsi_resp));
+		/* Windows NCSI probe (/connecttest.txt, /ncsi.txt, /redirect): 302 redirect to 192.168.4.1 */
+		if (strstr(buffer, "connecttest.txt") || strstr(buffer, "ncsi.txt") || strstr(buffer, "GET /redirect")) {
+			LOG_INF("Redirecting Windows NCSI probe to http://%s/", AP_IP_STR);
+			const char ncsi_redir[] =
+				"HTTP/1.1 302 Found\r\n"
+				"Location: http://192.168.4.1/\r\n"
+				"Cache-Control: no-cache, no-store\r\n"
+				"Content-Length: 0\r\n"
+				"Connection: close\r\n\r\n";
+			send_all(client_fd, ncsi_redir, strlen(ncsi_redir));
 			close(client_fd);
 			return;
 		}
@@ -602,17 +619,24 @@ static void handle_http_client(int client_fd)
 			}
 		}
 
-		/* Read current battery voltage and percent */
+		/* Read current battery voltage and percent + remaining time before deep sleep */
 		int vbat_mv = 0;
 		int bat_pct = 0;
-		char bat_html[128];
+		int64_t rem_ms = (sleep_deadline_ms > 0)
+			? (sleep_deadline_ms - k_uptime_get())
+			: ((int64_t)INACTIVITY_TIMEOUT_SEC * 1000LL);
+		int rem_sec = (rem_ms > 0) ? (int)(rem_ms / 1000LL) : 0;
+		char bat_html[256];
 		if (read_battery_status(&vbat_mv, &bat_pct) == 0) {
 			snprintf(bat_html, sizeof(bat_html),
-				 "<div class='bat-badge'>&#x1F50B; Battery: %d.%02dV (%d%%)</div>",
-				 vbat_mv / 1000, (vbat_mv % 1000) / 10, bat_pct);
+				 "<div class='bat-badge'>&#x1F50B; Battery: %d.%02dV (%d%%)</div>"
+				 "<div class='bat-badge' id='sleepBadge' style='background:#fff3e0;color:#e65100'>&#x23F1; Auto-sleep in <span id='sleepSec'>%d</span></div>",
+				 vbat_mv / 1000, (vbat_mv % 1000) / 10, bat_pct, rem_sec);
 		} else {
 			snprintf(bat_html, sizeof(bat_html),
-				 "<div class='bat-badge'>&#x1F50B; Battery: USB / N/A</div>");
+				 "<div class='bat-badge'>&#x1F50B; Battery: USB / N/A</div>"
+				 "<div class='bat-badge' id='sleepBadge' style='background:#fff3e0;color:#e65100'>&#x23F1; Auto-sleep in <span id='sleepSec'>%d</span></div>",
+				 rem_sec);
 		}
 
 		/* Serve dynamic HTML on all GET requests (Captive Portal support) */
@@ -743,6 +767,7 @@ static void dns_server_task(void *p1, void *p2, void *p3)
 		if (q_end > n) continue;
 
 		int resp_len = q_end;
+		if (resp_len + 16 > (int)sizeof(buf)) continue;
 		/* Append answer: pointer to question name (0xc00c) */
 		buf[resp_len++] = 0xc0;
 		buf[resp_len++] = 0x0c;
@@ -768,8 +793,8 @@ static void dns_server_task(void *p1, void *p2, void *p3)
 	}
 }
 
-K_THREAD_DEFINE(dns_thread, 2048, dns_server_task, NULL, NULL, NULL, 7, 0, 0);
-K_THREAD_DEFINE(http_thread, 4096, http_server_task, NULL, NULL, NULL, 7, 0, 0);
+K_THREAD_DEFINE(dns_thread, 3072, dns_server_task, NULL, NULL, NULL, 7, 0, 0);
+K_THREAD_DEFINE(http_thread, 6144, http_server_task, NULL, NULL, NULL, 7, 0, 0);
 
 static int start_softap(void)
 {
@@ -908,6 +933,7 @@ int main(void)
 
 	esp_sleep_wakeup_cause_t wakeup_cause = esp_sleep_get_wakeup_cause();
 	LOG_INF("=== ESP32-C6-ePaper-1.54 QR System Started ===");
+	LOG_INF("FW: %s (%s %s)", APP_GIT_HASH, __DATE__, __TIME__);
 	LOG_INF("Wakeup cause: %d", wakeup_cause);
 
 	/* Initialize User Status LED & Power Button Monitor */
@@ -926,6 +952,7 @@ int main(void)
 	}
 
 	/* Wait for user to confirm input and submit QR from web UI */
+	sleep_deadline_ms = k_uptime_get() + ((int64_t)INACTIVITY_TIMEOUT_SEC * 1000LL);
 	LOG_INF("Waiting for QR input from mobile client (timeout: %d s)...", INACTIVITY_TIMEOUT_SEC);
 	if (k_sem_take(&qr_received_sem, K_SECONDS(INACTIVITY_TIMEOUT_SEC)) != 0) {
 		LOG_WRN("Inactivity timeout (%d s) reached without input. Entering deep sleep to save battery.",
