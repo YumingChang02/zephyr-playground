@@ -1,0 +1,112 @@
+#include <zephyr/dt-bindings/pinctrl/esp32c6-pinctrl.h>
+#include <zephyr/dt-bindings/gpio/gpio.h>
+
+/ {
+	chosen {
+		zephyr,console = &usb_serial;
+		zephyr,shell-uart = &usb_serial;
+	};
+
+	aliases {
+		epd-pwr = &epd_pwr_pin;
+		pwr-btn = &pwr_button;
+		user-led = &user_led_pin;
+	};
+
+	zephyr,user {
+		io-channels = <&adc0 0>;
+	};
+
+	epd_power {
+		compatible = "gpio-leds";
+		epd_pwr_pin: epd_pwr_pin {
+			gpios = <&tca9554 0 GPIO_ACTIVE_HIGH>;
+			label = "EPD Power Gate";
+		};
+		bat_ctrl_pin: bat_ctrl_pin {
+			gpios = <&tca9554 5 GPIO_ACTIVE_HIGH>;
+			label = "Battery Power Latch";
+		};
+		user_led_pin: user_led_pin {
+			gpios = <&tca9554 4 GPIO_ACTIVE_LOW>;
+			label = "User Status LED";
+		};
+	};
+
+	pwr_keys {
+		compatible = "gpio-keys";
+		pwr_button: pwr_button {
+			label = "Power Button";
+			gpios = <&gpio0 2 (GPIO_PULL_UP | GPIO_ACTIVE_LOW)>;
+		};
+	};
+};
+
+&usb_serial {
+	status = "okay";
+};
+
+&pinctrl {
+	i2c0_default: i2c0_default {
+		group1 {
+			pinmux = <I2C0_SDA_GPIO18>,
+				 <I2C0_SCL_GPIO8>;
+			bias-pull-up;
+			drive-open-drain;
+		};
+	};
+
+	spim2_default: spim2_default {
+		group1 {
+			pinmux = <SPIM2_SCLK_GPIO6>,
+				 <SPIM2_MOSI_GPIO5>;
+		};
+		group2 {
+			pinmux = <SPIM2_MISO_GPIO4>;
+			bias-pull-up;
+		};
+	};
+};
+
+&i2c0 {
+	status = "okay";
+	clock-frequency = <I2C_BITRATE_FAST>;
+	pinctrl-0 = <&i2c0_default>;
+	pinctrl-names = "default";
+
+	tca9554: tca9554@20 {
+		compatible = "ti,tca9554";
+		reg = <0x20>;
+		gpio-controller;
+		#gpio-cells = <2>;
+		ngpios = <8>;
+		status = "okay";
+	};
+};
+
+&flash0 {
+	reg = <0x0 DT_SIZE_M(16)>;
+	ranges = <0x0 0x0 DT_SIZE_M(16)>;
+};
+
+&spi2 {
+	#address-cells = <1>;
+	#size-cells = <0>;
+	status = "okay";
+	pinctrl-0 = <&spim2_default>;
+	pinctrl-names = "default";
+};
+
+&adc0 {
+	status = "okay";
+	#address-cells = <1>;
+	#size-cells = <0>;
+
+	channel@0 {
+		reg = <0>;
+		zephyr,gain = "ADC_GAIN_1_4";
+		zephyr,reference = "ADC_REF_INTERNAL";
+		zephyr,acquisition-time = <ADC_ACQ_TIME_DEFAULT>;
+		zephyr,resolution = <12>;
+	};
+};
