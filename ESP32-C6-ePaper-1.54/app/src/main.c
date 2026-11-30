@@ -22,6 +22,9 @@
 #include <zephyr/net/dhcpv4_server.h>
 #include <zephyr/net/socket.h>
 #include <zephyr/sys/poweroff.h>
+#include <zephyr/sys/reboot.h>
+#include <zephyr/dfu/mcuboot.h>
+#include <zephyr/dfu/flash_img.h>
 #include <esp_sleep.h>
 #include <string.h>
 #include <stdio.h>
@@ -50,6 +53,58 @@ LOG_MODULE_REGISTER(main, LOG_LEVEL_INF);
 #define HTTP_PORT       80
 #define INACTIVITY_TIMEOUT_SEC 180 /* 3 minutes inactivity timeout */
 #define WAKEUP_PIN      GPIO_NUM_2  /* Onboard PWR button */
+
+#define PWR_BTN_NODE DT_ALIAS(pwr_btn)
+#if DT_NODE_HAS_STATUS(PWR_BTN_NODE, okay)
+static const struct gpio_dt_spec pwr_btn = GPIO_DT_SPEC_GET(PWR_BTN_NODE, gpios);
+#define HAS_PWR_BTN 1
+#else
+#define HAS_PWR_BTN 0
+#endif
+
+static struct k_work_delayable pwr_btn_work;
+static int pwr_btn_press_count = 0;
+
+static void pwr_btn_work_handler(struct k_work *work)
+{
+#if HAS_PWR_BTN
+	if (!gpio_is_ready_dt(&pwr_btn)) {
+		return;
+	}
+
+	int val = gpio_pin_get_dt(&pwr_btn);
+	if (val > 0) { /* Active-low: 1 means pressed */
+		pwr_btn_press_count++;
+		if (pwr_btn_press_count >= 50) { /* 50 * 100ms = 5000ms (5 seconds) */
+			LOG_WRN("!!! Power button held for 5 seconds. Force rebooting now... !!!");
+			k_msleep(50);
+			sys_reboot(SYS_REBOOT_COLD);
+		} else {
+			if (pwr_btn_press_count % 10 == 0) {
+				LOG_INF("Power button held: %d/5 seconds...", pwr_btn_press_count / 10);
+			}
+			k_work_reschedule(&pwr_btn_work, K_MSEC(100));
+		}
+	} else {
+		pwr_btn_press_count = 0;
+		k_work_reschedule(&pwr_btn_work, K_MSEC(100));
+	}
+#endif
+}
+
+static void pwr_btn_init(void)
+{
+#if HAS_PWR_BTN
+	if (gpio_is_ready_dt(&pwr_btn)) {
+		gpio_pin_configure_dt(&pwr_btn, GPIO_INPUT);
+		k_work_init_delayable(&pwr_btn_work, pwr_btn_work_handler);
+		k_work_reschedule(&pwr_btn_work, K_MSEC(100));
+		LOG_INF("Power button monitor initialized (5s long-press force reboot)");
+	} else {
+		LOG_WRN("Power button GPIO not ready");
+	}
+#endif
+}
 
 #define LED_NODE DT_ALIAS(user_led)
 #if DT_NODE_HAS_STATUS(LED_NODE, okay)
@@ -295,6 +350,12 @@ static const char HTML_PART2[] =
 "<p>Enter text or URL to print on the 1.54&quot; e-Paper display. Device enters deep sleep after printing.</p>"
 "<textarea id='qrText' placeholder='https://example.com or any text...'></textarea>"
 "<button class='btn' onclick='openConfirm()'>Review &amp; Print QR</button>"
+"<hr style='margin:24px 0 16px;border:none;border-top:1px solid #eee;'>"
+"<h3 style='margin:0 0 8px;font-size:15px;color:#555;'>Firmware OTA Update</h3>"
+"<p style='font-size:12px;margin:0 0 12px;color:#777;'>Select signed binary (zephyr.signed.bin):</p>"
+"<input type='file' id='otaFile' accept='.bin' style='margin-bottom:12px;font-size:13px;width:100%;'>"
+"<button class='btn' id='otaBtn' style='background:#f2994a;margin-top:0;' onclick='uploadOTA()'>Flash Firmware OTA</button>"
+"<div id='otaStatus' style='font-size:13px;margin-top:10px;text-align:center;font-weight:600;'></div>"
 "</div>"
 "<div id='modal' class='modal'>"
 "<div class='modal-card'>"
@@ -324,6 +385,37 @@ static const char HTML_PART2[] =
 "  }"
 " };"
 " xhr.send('text='+encodeURIComponent(t));"
+"}"
+"function uploadOTA(){"
+" var fileInput=document.getElementById('otaFile');"
+" if(!fileInput.files.length){alert('Please select a .bin file first.');return;}"
+" var file=fileInput.files[0];"
+" var btn=document.getElementById('otaBtn');"
+" var status=document.getElementById('otaStatus');"
+" btn.disabled=true;"
+" status.innerText='Uploading 0%...';"
+" var xhr=new XMLHttpRequest();"
+" xhr.open('POST','/upload_ota',true);"
+" xhr.setRequestHeader('Content-Type','application/octet-stream');"
+" xhr.upload.onprogress=function(e){"
+"  if(e.lengthComputable){"
+"   var pct=Math.round((e.loaded/e.total)*100);"
+"   status.innerText='Uploading '+pct+'% ('+Math.round(e.loaded/1024)+' KB)...';"
+"  }"
+" };"
+" xhr.onload=function(){"
+"  if(xhr.status===200){"
+"   status.innerHTML='<span style=\"color:#28a745\">OTA Flash Success! Rebooting...</span>';"
+"  }else{"
+"   status.innerHTML='<span style=\"color:#dc3545\">OTA Failed: '+xhr.responseText+'</span>';"
+"   btn.disabled=false;"
+"  }"
+" };"
+" xhr.onerror=function(){"
+"  status.innerHTML='<span style=\"color:#dc3545\">OTA Upload Network Error</span>';"
+"  btn.disabled=false;"
+" };"
+" xhr.send(file);"
 "}"
 "</script></body></html>";
 
@@ -367,7 +459,94 @@ static void handle_http_client(int client_fd)
 	LOG_INF("[HTTP] %s", buffer);
 	if (eol) *eol = '\r';
 
-	if (strncmp(buffer, "POST /print_qr", 14) == 0) {
+	if (strncmp(buffer, "POST /upload_ota", 16) == 0) {
+		LOG_INF("[OTA] Received OTA firmware upload request");
+		/* Parse Content-Length */
+		int content_len = 0;
+		char *cl_hdr = strstr(buffer, "Content-Length: ");
+		if (!cl_hdr) cl_hdr = strstr(buffer, "content-length: ");
+		if (cl_hdr) {
+			content_len = atoi(cl_hdr + 16);
+		}
+
+		if (content_len <= 0 || content_len > 1800000) {
+			LOG_ERR("[OTA] Invalid Content-Length: %d", content_len);
+			const char err_resp[] = "HTTP/1.1 400 Bad Request\r\nContent-Length: 22\r\nConnection: close\r\n\r\nInvalid Content-Length";
+			send_all(client_fd, err_resp, strlen(err_resp));
+			close(client_fd);
+			return;
+		}
+
+		char *body = strstr(buffer, "\r\n\r\n");
+		if (!body) {
+			LOG_ERR("[OTA] Header end not found");
+			close(client_fd);
+			return;
+		}
+		body += 4;
+		int header_bytes = body - buffer;
+		int body_in_buf = received - header_bytes;
+
+		/* Initialize flash img context */
+		struct flash_img_context flash_ctx;
+		int err = flash_img_init(&flash_ctx);
+		if (err < 0) {
+			LOG_ERR("[OTA] flash_img_init failed: %d", err);
+			const char err_resp[] = "HTTP/1.1 500 Internal Error\r\nContent-Length: 22\r\nConnection: close\r\n\r\nFlash Init Error";
+			send_all(client_fd, err_resp, strlen(err_resp));
+			close(client_fd);
+			return;
+		}
+
+		/* Write initial bytes if present */
+		int total_written = 0;
+		if (body_in_buf > 0) {
+			int to_write = (body_in_buf > content_len) ? content_len : body_in_buf;
+			err = flash_img_buffered_write(&flash_ctx, (const uint8_t *)body, to_write, false);
+			if (err < 0) {
+				LOG_ERR("[OTA] First write failed: %d", err);
+			}
+			total_written += to_write;
+		}
+
+		/* Receive remaining bytes from TCP stream */
+		while (total_written < content_len) {
+			int chunk = content_len - total_written;
+			if (chunk > sizeof(buffer)) chunk = sizeof(buffer);
+			int r = recv(client_fd, buffer, chunk, 0);
+			if (r <= 0) {
+				LOG_ERR("[OTA] Socket read error at %d/%d bytes: %d", total_written, content_len, errno);
+				break;
+			}
+			bool is_final = (total_written + r >= content_len);
+			err = flash_img_buffered_write(&flash_ctx, (const uint8_t *)buffer, r, is_final);
+			if (err < 0) {
+				LOG_ERR("[OTA] Flash write failed: %d", err);
+				break;
+			}
+			total_written += r;
+		}
+
+		if (total_written >= content_len) {
+			/* Final flush */
+			flash_img_buffered_write(&flash_ctx, NULL, 0, true);
+			LOG_INF("[OTA] Successfully flashed %d bytes to secondary slot! Requesting upgrade...", total_written);
+			boot_request_upgrade(BOOT_UPGRADE_PERMANENT);
+			const char ok_resp[] = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK";
+			send_all(client_fd, ok_resp, strlen(ok_resp));
+			k_msleep(500);
+			close(client_fd);
+			LOG_INF("[OTA] Rebooting system into new firmware...");
+			sys_reboot(SYS_REBOOT_COLD);
+			return;
+		} else {
+			LOG_ERR("[OTA] Flash aborted or incomplete: %d/%d", total_written, content_len);
+			const char err_resp[] = "HTTP/1.1 500 Internal Error\r\nContent-Length: 17\r\nConnection: close\r\n\r\nFlash Write Error";
+			send_all(client_fd, err_resp, strlen(err_resp));
+			close(client_fd);
+			return;
+		}
+	} else if (strncmp(buffer, "POST /print_qr", 14) == 0) {
 		char *body = strstr(buffer, "\r\n\r\n");
 		if (body) {
 			body += 4;
@@ -385,15 +564,16 @@ static void handle_http_client(int client_fd)
 		}
 		send_all(client_fd, SUCCESS_RESP, strlen(SUCCESS_RESP));
 	} else if (strncmp(buffer, "GET ", 4) == 0) {
-		/* Windows NCSI connecttest check: return HTTP 200 with "Microsoft Connect Test" or redirect */
-		if (strstr(buffer, "connecttest.txt")) {
-			LOG_INF("Handling Windows NCSI probe");
-			const char redir[] =
-				"HTTP/1.1 302 Found\r\n"
-				"Location: http://192.168.4.1/\r\n"
-				"Content-Length: 0\r\n"
-				"Connection: close\r\n\r\n";
-			send_all(client_fd, redir, strlen(redir));
+		/* Windows NCSI probe: /connecttest.txt or /ncsi.txt */
+		if (strstr(buffer, "connecttest.txt") || strstr(buffer, "ncsi.txt")) {
+			LOG_INF("Handling Windows NCSI active probe (200 OK)");
+			const char ncsi_resp[] =
+				"HTTP/1.1 200 OK\r\n"
+				"Content-Type: text/plain\r\n"
+				"Content-Length: 21\r\n"
+				"Connection: close\r\n\r\n"
+				"Microsoft Connect Test";
+			send_all(client_fd, ncsi_resp, strlen(ncsi_resp));
 			close(client_fd);
 			return;
 		}
@@ -530,6 +710,22 @@ static void dns_server_task(void *p1, void *p2, void *p3)
 		socklen_t addr_len = sizeof(client_addr);
 		int n = recvfrom(sock, buf, sizeof(buf), 0, (struct sockaddr *)&client_addr, &addr_len);
 		if (n < 12) continue; // Minimum DNS query header
+
+		/* Extract query domain name for logging */
+		char qname[128];
+		int d_pos = 12;
+		int out_pos = 0;
+		while (d_pos < n && buf[d_pos] != 0) {
+			int l = buf[d_pos++];
+			for (int i = 0; i < l && d_pos < n && out_pos < sizeof(qname) - 2; i++) {
+				qname[out_pos++] = buf[d_pos++];
+			}
+			qname[out_pos++] = '.';
+		}
+		if (out_pos > 0) qname[out_pos - 1] = '\0';
+		else qname[0] = '\0';
+
+		LOG_INF("[DNS] Query: '%s' -> %s", qname, AP_IP_STR);
 
 		/* Modify query header to create response: QR=1 (response), AA=1, RA=1 */
 		buf[2] = 0x81;
@@ -702,15 +898,22 @@ static void enter_deep_sleep(void)
 
 int main(void)
 {
+	/* Confirm currently running image if booted via MCUboot */
+	if (!boot_is_img_confirmed()) {
+		LOG_INF("Confirming running firmware image in MCUboot...");
+		boot_write_img_confirmed();
+	}
+
 	k_sem_init(&qr_received_sem, 0, 1);
 
 	esp_sleep_wakeup_cause_t wakeup_cause = esp_sleep_get_wakeup_cause();
 	LOG_INF("=== ESP32-C6-ePaper-1.54 QR System Started ===");
 	LOG_INF("Wakeup cause: %d", wakeup_cause);
 
-	/* Initialize User Status LED */
+	/* Initialize User Status LED & Power Button Monitor */
 	led_init();
 	led_set_state(LED_BLINKING_FAST); /* Wi-Fi preparing / AP starting */
+	pwr_btn_init();
 
 	/* Initialize EPD hardware */
 	if (epd_init() < 0) {
