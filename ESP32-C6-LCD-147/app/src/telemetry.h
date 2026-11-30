@@ -22,23 +22,6 @@
 #define PROFILE_STAGE_HIGH          3
 #define PROFILE_STAGE_DROP          4
 
-typedef struct __attribute__((packed)) {
-	uint32_t sample_id;
-	uint32_t motor_rpm;
-	int32_t  temp_mc;              /* milli-Celsius (e.g. 42100 = 42.1 C) */
-	uint32_t bus_mv;               /* milli-Volts (e.g. 12050 = 12.05 V)  */
-	int32_t  current_ma;           /* milli-Amps (signed, e.g. -85 .. 250 mA) */
-	int64_t  uptime_ms;
-	uint8_t  pwm_pct;              /* current duty cycle 0..100%          */
-	uint8_t  profile_stage;        /* PROFILE_STAGE_*                     */
-	uint16_t profile_elapsed_sec;  /* which second point is currently at  */
-	uint16_t profile_total_sec;    /* total duration of 4 stages in sec   */
-	uint8_t  throttle_active;      /* 0=normal, 1=throttling, 2=recovering */
-	uint8_t  throttle_drop_pct;    /* active PWM reduction 0..100%        */
-	uint16_t throttle_base_rpm;    /* armed baseline RPM (0=unarmed)      */
-	int16_t  throttle_base_ma;     /* armed baseline mA                   */
-} telemetry_packet_t;
-
 typedef struct {
 	uint32_t sample_id;
 	uint32_t motor_rpm;
@@ -50,10 +33,6 @@ typedef struct {
 	uint8_t  profile_stage;
 	uint16_t profile_elapsed_sec;
 	uint16_t profile_total_sec;
-	uint8_t  throttle_active;
-	uint8_t  throttle_drop_pct;
-	uint16_t throttle_base_rpm;
-	int16_t  throttle_base_ma;
 	char     iso_time[32];
 	char     date_str[16];
 } telemetry_full_t;
@@ -87,26 +66,6 @@ typedef struct __attribute__((packed)) {
 	uint8_t  manual_pwm;           /* 0..100% when action == PWM_ACTION_MANUAL_PWM */
 } pwm_profile_ctrl_t;
 
-#define DEFAULT_THROTTLE_ENABLED        1
-#define DEFAULT_THROTTLE_MAX_DROP_PCT   60
-#define DEFAULT_THROTTLE_SLOPE_PCT_S    5
-#define DEFAULT_THROTTLE_RPM_RISE_PCT   10
-#define DEFAULT_THROTTLE_CURR_DROP_PCT  15
-#define DEFAULT_THROTTLE_COOLDOWN_SEC   8
-
-#define THROTTLE_STATE_NORMAL           0
-#define THROTTLE_STATE_ACTIVE           1
-#define THROTTLE_STATE_RECOVERING       2
-
-typedef struct __attribute__((packed)) {
-	uint8_t  enabled;
-	uint8_t  max_drop_pct;
-	uint8_t  slope_pct_per_sec;
-	uint8_t  rpm_rise_pct;
-	uint8_t  curr_drop_pct;
-	uint8_t  cooldown_sec;
-} pwm_throttle_ctrl_t;
-
 #ifndef CONFIG_APP_CAL_WARMUP_MS
 #define CONFIG_APP_CAL_WARMUP_MS 6500
 #endif
@@ -122,7 +81,6 @@ typedef struct __attribute__((packed)) {
 #define AIR_CAL_MIN_PCT     10
 #define AIR_CAL_STEP_PCT    5
 #define AIR_CAL_POINTS      19 /* 10%, 15%, 20%, ..., 100% */
-#define AIR_CAL_TOTAL_STEPS (AIR_CAL_POINTS + AIR_CAL_POINTS - 1) /* 19 up (10..100) + 18 down (95..10) = 37 steps */
 
 typedef struct {
 	uint8_t  pwm_pct;
@@ -136,8 +94,6 @@ typedef struct {
 	cal_point_t pts[AIR_CAL_POINTS];
 } cal_data_t;
 
-typedef cal_data_t air_cal_data_t;
-
 #define DEFAULT_CL_START_PWM_PCT    80
 #define DEFAULT_CL_LOWER_CLIP_PCT   25
 #define DEFAULT_CL_CHECK_SEC        5
@@ -146,9 +102,9 @@ typedef cal_data_t air_cal_data_t;
 #define DEFAULT_CL_CAL_RPM_SHIFT    0
 #define DEFAULT_CL_CAL_PWR_SHIFT    0
 #define DEFAULT_CL_RPM_DROP_PCT     3
-#define DEFAULT_CL_DEAD_DETECT_SEC  15
-#define DEFAULT_CL_STAGE_TOTAL_SEC  90
-#define DEFAULT_CL_CUTOFF_SEC       45
+#define DEFAULT_CL_DEAD_DETECT_SEC  120
+#define DEFAULT_CL_STAGE_TOTAL_SEC  600
+#define DEFAULT_CL_CUTOFF_SEC       180
 
 typedef struct {
 	uint8_t  start_pwm_pct;    /* initial test PWM at start of cycle (default 70%) */

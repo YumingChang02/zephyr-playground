@@ -23,6 +23,9 @@
 #include <zephyr/net/sntp.h>
 #include <zephyr/sys/printk.h>
 #include <zephyr/sys/byteorder.h>
+#include <zephyr/sys/reboot.h>
+#include <zephyr/dfu/mcuboot.h>
+#include <zephyr/dfu/flash_img.h>
 #include <zephyr/spinlock.h>
 #include <ff.h>
 
@@ -118,10 +121,6 @@ typedef struct {
 	uint8_t  stage;
 	uint16_t elapsed_sec;
 	uint16_t total_sec;
-	uint8_t  throttle_active;
-	uint8_t  throttle_drop_pct;
-	uint16_t throttle_base_rpm;
-	int16_t  throttle_base_ma;
 	int64_t  uptime_ms;
 	uint32_t sample_id;
 } motor_speed_sample_t;
@@ -195,16 +194,6 @@ static volatile bool     g_prof_log_pending = false;
 static volatile uint32_t g_prof_ctrl_rx_count = 0;
 static volatile uint8_t  g_last_ctrl_action = PWM_ACTION_START_PROFILE;
 static volatile uint8_t  g_last_ctrl_manual_pwm = 0;
-
-static pwm_throttle_ctrl_t g_throttle_cfg = {
-	.enabled = DEFAULT_THROTTLE_ENABLED,
-	.max_drop_pct = DEFAULT_THROTTLE_MAX_DROP_PCT,
-	.slope_pct_per_sec = DEFAULT_THROTTLE_SLOPE_PCT_S,
-	.rpm_rise_pct = DEFAULT_THROTTLE_RPM_RISE_PCT,
-	.curr_drop_pct = DEFAULT_THROTTLE_CURR_DROP_PCT,
-	.cooldown_sec = DEFAULT_THROTTLE_COOLDOWN_SEC,
-};
-static volatile bool     g_throttle_log_pending = false;
 
 static closed_loop_ctrl_t g_closed_loop_cfg = {
 	.start_pwm_pct = DEFAULT_CL_START_PWM_PCT,
@@ -434,24 +423,15 @@ static void motor_speed_thread_fn(void *p1, void *p2, void *p3)
 			cur_sub_ms = (uint32_t)(current_time_ms % 1000ULL);
 		}
 
-		/* Read current profile and throttle configuration */
+		/* Read current profile configuration */
 		k_spinlock_key_t pkey = k_spin_lock(&profile_spinlock);
 		pwm_profile_ctrl_t cfg = g_prof_cfg;
-		pwm_throttle_ctrl_t throt_cfg = g_throttle_cfg;
 		bool prof_log_pending = g_prof_log_pending;
 		g_prof_log_pending = false;
-		bool throt_log_pending = g_throttle_log_pending;
-		g_throttle_log_pending = false;
 		uint32_t ctrl_rx_cnt = g_prof_ctrl_rx_count;
 		uint8_t last_action = g_last_ctrl_action;
 		uint8_t last_manual = g_last_ctrl_manual_pwm;
 		k_spin_unlock(&profile_spinlock, pkey);
-
-		if (throt_log_pending) {
-			printk("[Thread 1] Throttle Cfg: en=%u max_drop=%u%% slope=%u%%/s rpm_rise=%u%% curr_drop=%u%% cooldown=%us\n",
-			       throt_cfg.enabled, throt_cfg.max_drop_pct, throt_cfg.slope_pct_per_sec,
-			       throt_cfg.rpm_rise_pct, throt_cfg.curr_drop_pct, throt_cfg.cooldown_sec);
-		}
 
 		if (prof_log_pending) {
 			const char *act_str = "UNKNOWN";
@@ -836,11 +816,7 @@ static void motor_speed_thread_fn(void *p1, void *p2, void *p3)
 			s_zero_pwm_since_ms = 0;
 		}
 
-		uint8_t s_throt_state = THROTTLE_STATE_NORMAL;
-		uint32_t drop_pct = 0;
 		duty_cycle_pct = effective_pwm;
-		uint16_t base_rpm_snap = 0U;
-		int16_t base_ma_snap = 0;
 		g_active_pwm_pct = duty_cycle_pct;
 		g_prof_stage = stage;
 		g_prof_elapsed_sec = prof_elapsed;
@@ -873,10 +849,10 @@ static void motor_speed_thread_fn(void *p1, void *p2, void *p3)
 			uint32_t oen_sel = GPIO.func_out_sel_cfg[0].oen_sel;
 			uint32_t lp_mux = LP_AON.gpio_mux.gpio_mux_sel;
 			uint32_t io_mux_g0 = REG_READ(IO_MUX_GPIO0_REG);
-			printk("[Thread 1] PWM Debug: seq=%u stage=%u (%u/%us) target=%u%% applied=%u%% throt=%u(-%u%%) base=%uRPM/%dmA rx=%u [LEDC duty=%u sig=%u idle=%u] [GPIO0: out_sel=%u oen=%u lp_mux=0x%x io_mux=0x%x]\n",
+			printk("[Thread 1] PWM Debug: seq=%u stage=%u (%u/%us) target=%u%% applied=%u%% rx=%u [LEDC duty=%u sig=%u idle=%u] [GPIO0: out_sel=%u oen=%u lp_mux=0x%x io_mux=0x%x]\n",
 			       sample_seq, stage, prof_elapsed, (uint16_t)total,
-			       duty_cycle_pct, s_applied_pwm_pct, s_throt_state, drop_pct,
-			       base_rpm_snap, base_ma_snap, ctrl_rx_cnt, hw_duty, sig_en, idle_lv,
+			       duty_cycle_pct, s_applied_pwm_pct,
+			       ctrl_rx_cnt, hw_duty, sig_en, idle_lv,
 			       out_sel, oen_sel, lp_mux, io_mux_g0);
 		}
 
@@ -894,10 +870,6 @@ static void motor_speed_thread_fn(void *p1, void *p2, void *p3)
 			.stage = stage,
 			.elapsed_sec = prof_elapsed,
 			.total_sec = (uint16_t)total,
-			.throttle_active = s_throt_state,
-			.throttle_drop_pct = (uint8_t)drop_pct,
-			.throttle_base_rpm = base_rpm_snap,
-			.throttle_base_ma = base_ma_snap,
 			.uptime_ms = current_time_ms,
 			.sample_id = ++sample_seq,
 		};
@@ -975,10 +947,6 @@ static void sensor_aggregator_thread_fn(void *p1, void *p2, void *p3)
 			.profile_stage = speed.stage,
 			.profile_elapsed_sec = speed.elapsed_sec,
 			.profile_total_sec = speed.total_sec,
-			.throttle_active = speed.throttle_active,
-			.throttle_drop_pct = speed.throttle_drop_pct,
-			.throttle_base_rpm = speed.throttle_base_rpm,
-			.throttle_base_ma = speed.throttle_base_ma,
 		};
 		get_formatted_time(full.iso_time, sizeof(full.iso_time),
 		                   full.date_str, sizeof(full.date_str));
@@ -1844,7 +1812,6 @@ static const char INDEX_HTML[] =
 "<span id=\"badge-sse\" class=\"badge\">SSE: Connecting...</span>"
 "<span id=\"badge-ntp\" class=\"badge\">NTP: Syncing...</span>"
 "<span id=\"badge-sd\" class=\"badge ok\">SD: Logging</span>"
-"<span id=\"badge-throt\" class=\"badge\">Dry-Run: Off</span>"
 "</div>"
 "<div style=\"display:flex;align-items:center;gap:10px;flex-wrap:wrap;background:#1e1e1e;padding:8px 12px;border-radius:6px;border:1px solid #333;margin-bottom:14px\">"
 "<span style=\"font-size:0.75rem;font-weight:600;color:#aaa\">&#x1F4BE; CSV Log:</span>"
@@ -1894,20 +1861,12 @@ static const char INDEX_HTML[] =
 "</div>"
 "</div>"
 "<div class=\"box\">"
-"<div class=\"box-title\">Dry-Run / Air-Draw PWM Throttling (Auto-Reduce PWM on RPM Rise + mA Drop)</div>"
-"<div style=\"display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px;margin-bottom:10px;align-items:end\">"
-"<div><label style=\"display:flex;align-items:center;gap:6px;font-size:0.8rem;cursor:pointer;padding:4px 0\"><input id=\"th-en\" type=\"checkbox\" checked> Enable Auto-Throttle</label></div>"
-"<div><div class=\"label\">Max PWM Drop X (%)</div><input id=\"th-drop\" type=\"number\" min=\"0\" max=\"100\" value=\"" STRINGIFY(DEFAULT_THROTTLE_MAX_DROP_PCT) "\" style=\"width:100%;background:#2a2a2a;border:1px solid #444;color:#fff;padding:4px 6px;border-radius:4px;box-sizing:border-box\"></div>"
-"<div><div class=\"label\">Slope Y (%/s)</div><input id=\"th-slope\" type=\"number\" min=\"1\" max=\"100\" value=\"" STRINGIFY(DEFAULT_THROTTLE_SLOPE_PCT_S) "\" style=\"width:100%;background:#2a2a2a;border:1px solid #444;color:#fff;padding:4px 6px;border-radius:4px;box-sizing:border-box\"></div>"
-"<div><div class=\"label\">RPM Rise Trigger (%)</div><input id=\"th-rpm\" type=\"number\" min=\"1\" max=\"200\" value=\"" STRINGIFY(DEFAULT_THROTTLE_RPM_RISE_PCT) "\" style=\"width:100%;background:#2a2a2a;border:1px solid #444;color:#fff;padding:4px 6px;border-radius:4px;box-sizing:border-box\"></div>"
-"<div><div class=\"label\">Current Drop Trigger (%)</div><input id=\"th-curr\" type=\"number\" min=\"1\" max=\"100\" value=\"" STRINGIFY(DEFAULT_THROTTLE_CURR_DROP_PCT) "\" style=\"width:100%;background:#2a2a2a;border:1px solid #444;color:#fff;padding:4px 6px;border-radius:4px;box-sizing:border-box\"></div>"
-"<div><div class=\"label\">Cooldown Hold (s)</div><input id=\"th-cd\" type=\"number\" min=\"1\" max=\"120\" value=\"" STRINGIFY(DEFAULT_THROTTLE_COOLDOWN_SEC) "\" style=\"width:100%;background:#2a2a2a;border:1px solid #444;color:#fff;padding:4px 6px;border-radius:4px;box-sizing:border-box\"></div>"
-"</div>"
+"<div class=\"box-title\">OTA Firmware Update (Upload zephyr.signed.bin)</div>"
 "<div style=\"display:flex;align-items:center;gap:10px;flex-wrap:wrap\">"
-"<button type=\"button\" onclick=\"saveThrottle()\" style=\"padding:6px 16px;background:#0288d1;color:#fff;border:none;border-radius:4px;font-weight:600;cursor:pointer\">Apply Throttle Config</button>"
-"<span id=\"throt-status\" style=\"font-size:0.8rem;color:#aaa\">Throttle: Disabled</span>"
+"<input id=\"ota-file\" type=\"file\" accept=\".bin\" style=\"font-size:0.8rem;color:#ccc\">"
+"<button type=\"button\" id=\"btn-ota\" onclick=\"uploadOta()\" style=\"padding:6px 16px;background:#6a1b9a;color:#fff;border:none;border-radius:4px;font-weight:600;cursor:pointer\">&#x2B06; Upload &amp; Reboot</button>"
+"<span id=\"ota-status\" style=\"font-size:0.8rem;color:#aaa\">Ready</span>"
 "</div>"
-"<div id=\"throt-diag\" style=\"font-size:0.75rem;color:#9e9e9e;margin-top:6px\"></div>"
 "</div>"
 "<div id=\"tip\"></div>"
 "<script>"
@@ -2069,28 +2028,6 @@ static const char INDEX_HTML[] =
 "drawCurve(-1);"
 "}"
 "}).catch(e=>{});"
-"function saveThrottle(){"
-"const en=document.getElementById('th-en').checked?1:0;"
-"const md=parseInt(document.getElementById('th-drop').value)||0;"
-"const sl=parseInt(document.getElementById('th-slope').value)||1;"
-"const rr=parseInt(document.getElementById('th-rpm').value)||1;"
-"const cd=parseInt(document.getElementById('th-curr').value)||1;"
-"const co=parseInt(document.getElementById('th-cd').value)||1;"
-"fetch('/api/throttle/config',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'enabled='+en+'&max_drop='+md+'&slope='+sl+'&rpm_rise='+rr+'&curr_drop='+cd+'&cooldown='+co})"
-".then(r=>r.json()).then(j=>{"
-"document.getElementById('throt-status').innerText=j.enabled?'Armed (-'+j.max_drop+'% @ '+j.slope+'%/s)':'Throttle: Disabled';"
-"}).catch(e=>{});"
-"}"
-"fetch('/api/throttle/config').then(r=>r.json()).then(tc=>{"
-"if(tc.enabled!==undefined){"
-"document.getElementById('th-en').checked=(tc.enabled>0);"
-"document.getElementById('th-drop').value=tc.max_drop;"
-"document.getElementById('th-slope').value=tc.slope;"
-"document.getElementById('th-rpm').value=tc.rpm_rise;"
-"document.getElementById('th-curr').value=tc.curr_drop;"
-"document.getElementById('th-cd').value=tc.cooldown;"
-"}"
-"}).catch(e=>{});"
 "const evt=new EventSource('/events');"
 "evt.onmessage=e=>{"
 "try{"
@@ -2129,20 +2066,6 @@ static const char INDEX_HTML[] =
 "}"
 "if(d.clients!==undefined)document.getElementById('badge-sse').innerText='SSE: '+d.clients+' Client'+(d.clients===1?'':'s');"
 "if(d.ntp!==undefined){const nb=document.getElementById('badge-ntp');if(d.ntp){nb.className='badge ok';nb.innerText='NTP: Synced';}else{nb.className='badge';nb.innerText='NTP: Syncing...';}}"
-"if(d.throt!==undefined){const tb=document.getElementById('badge-throt');const ts=document.getElementById('throt-status');const td=document.getElementById('throt-diag');const en=document.getElementById('th-en').checked;"
-"if(d.throt===1){tb.className='badge err';tb.innerText='THROTTLED -'+(d.throt_drop||0)+'%';if(ts)ts.innerText='Dry-Run Active: reducing PWM by '+(d.throt_drop||0)+'%';}"
-"else if(d.throt===2){tb.className='badge err';tb.innerText='RECOVERING -'+(d.throt_drop||0)+'%';if(ts)ts.innerText='Recovering PWM (-'+(d.throt_drop||0)+'%)';}"
-"else if(en){tb.className='badge ok';tb.innerText='Dry-Run: Armed';if(ts)ts.innerText='Armed (Normal)';}"
-"else{tb.className='badge';tb.innerText='Dry-Run: Off';if(ts)ts.innerText='Throttle: Disabled';}"
-"if(td){if(!en){td.innerText='';}else if(d.throt_brpm>0){"
-"const rr=parseInt(document.getElementById('th-rpm').value)||15;"
-"const cd=parseInt(document.getElementById('th-curr').value)||20;"
-"const tgtRpm=Math.round(d.throt_brpm*(1+rr/100));"
-"const tgtMa=Math.round(d.throt_bma*(1-cd/100));"
-"const devRpm=((d.rpm-d.throt_brpm)/d.throt_brpm*100).toFixed(1);"
-"const devMa=(d.throt_bma>0)?((d.curr-d.throt_bma)/d.throt_bma*100).toFixed(1):'0.0';"
-"td.innerHTML='<b>Armed Target:</b> RPM &ge; '+tgtRpm+' (+'+rr+'% from '+d.throt_brpm+') &bull; Curr &le; '+tgtMa+' mA (-'+cd+'% from '+d.throt_bma+' mA)<br><b>Current Deviation:</b> RPM '+(devRpm>=0?'+':'')+devRpm+'% ('+d.rpm+' vs '+d.throt_brpm+') &bull; Curr '+(devMa>=0?'+':'')+devMa+'% ('+d.curr+' vs '+d.throt_bma+' mA)';"
-"}else{td.innerText='Settling baseline (need 2s steady PWM > 0% with RPM > 50 & Curr > 10 mA)...';}}}"
 "render();"
 "}catch(err){}"
 "};"
@@ -2195,6 +2118,22 @@ static const char INDEX_HTML[] =
 "document.body.innerHTML='<div style=\"font-family:sans-serif;background:#121212;color:#fff;display:flex;flex-direction:column;align-items:center;justify-content:center;height:100vh;margin:0\"><h2 style=\"color:#ffb74d\">&#x1F504; Rebooting Controller...</h2><p style=\"color:#aaa\">Reconnecting to dashboard in <span id=\"cd\">5</span>s</p></div>';"
 "let cnt=5;const tm=setInterval(()=>{cnt--;const el=document.getElementById('cd');if(el)el.innerText=cnt;if(cnt<=0){clearInterval(tm);window.location.reload();}},1000);"
 "}"
+"function uploadOta(){"
+"const fi=document.getElementById('ota-file'),st=document.getElementById('ota-status'),btn=document.getElementById('btn-ota');"
+"if(!fi||!fi.files||fi.files.length===0){alert('Select a zephyr.signed.bin file first');return;}"
+"const f=fi.files[0];"
+"if(!confirm('Flash '+f.name+' ('+Math.round(f.size/1024)+' KB) and reboot?'))return;"
+"btn.disabled=true;st.style.color='#ffb74d';st.innerText='Uploading 0%...';"
+"const xhr=new XMLHttpRequest();"
+"xhr.open('POST','/api/ota',true);"
+"xhr.upload.onprogress=e=>{if(e.lengthComputable)st.innerText='Uploading '+Math.round(e.loaded*100/e.total)+'% ('+Math.round(e.loaded/1024)+' KB)...';};"
+"xhr.onload=()=>{btn.disabled=false;if(xhr.status===200){st.style.color='#81c784';st.innerText='OTA complete! Rebooting into new firmware...';"
+"setTimeout(()=>{document.body.innerHTML='<div style=\"font-family:sans-serif;background:#121212;color:#fff;display:flex;flex-direction:column;align-items:center;justify-content:center;height:100vh;margin:0\"><h2 style=\"color:#81c784\">&#x2705; OTA Complete &bull; Rebooting...</h2><p style=\"color:#aaa\">MCUboot swapping image, reconnecting in <span id=\"cd\">12</span>s</p></div>';"
+"let cnt=12;const tm=setInterval(()=>{cnt--;const el=document.getElementById('cd');if(el)el.innerText=cnt;if(cnt<=0){clearInterval(tm);window.location.reload();}},1000);},400);"
+"}else{st.style.color='#ef9a9a';st.innerText='OTA failed: '+xhr.status+' '+xhr.responseText;}};"
+"xhr.onerror=()=>{btn.disabled=false;st.style.color='#ef9a9a';st.innerText='OTA upload error';};"
+"xhr.send(f);"
+"}"
 "loadCsvList();"
 "(function(){"
 "const card=document.createElement('div');card.className='box';"
@@ -2222,8 +2161,7 @@ static const char INDEX_HTML[] =
 "+'<label>Stage Total (s)<input class=\"cl-in\" id=\"cl-stot\" type=\"number\" min=\"1\" max=\"3600\"></label>'"
 "+'<label>Cutoff (s)<input class=\"cl-in\" id=\"cl-scut\" type=\"number\" min=\"1\" max=\"3600\"></label>'"
 "+'</div><button class=\"btn\" style=\"margin-top:8px\" onclick=\"saveCL()\">Apply Closed-Loop</button>';"
-"document.querySelectorAll('.box').forEach(b=>{const t=b.querySelector('.box-title');if(t&&(t.textContent.includes('4-Stage PWM')||t.textContent.includes('Dry-Run')||t.textContent.includes('Motor RPM History')))b.style.display='none';if(t&&t.textContent.includes('Voltage'))t.innerHTML='Voltage, Current &amp; Motor RPM History (Dual Y-Axis)';});"
-"const bt=document.getElementById('badge-throt');if(bt)bt.style.display='none';"
+"document.querySelectorAll('.box').forEach(b=>{const t=b.querySelector('.box-title');if(t&&(t.textContent.includes('4-Stage PWM')||t.textContent.includes('Motor RPM History')))b.style.display='none';if(t&&t.textContent.includes('Voltage'))t.innerHTML='Voltage, Current &amp; Motor RPM History (Dual Y-Axis)';});"
 "document.body.appendChild(card);"
 "})();"
 "let calData=null;"
@@ -2823,7 +2761,106 @@ static void wifi_http_thread_fn(void *p1, void *p2, void *p3)
 				int rlen = recv(client_fd, rx_buf, sizeof(rx_buf) - 1, 0);
 				if (rlen > 0) {
 					rx_buf[rlen] = '\0';
-					if (strncmp(rx_buf, "POST ", 5) == 0) {
+					if (strncmp(rx_buf, "POST /api/ota", 13) == 0) {
+						/* Ensure full HTTP headers are received before streaming binary OTA body */
+						char *hdr_end = strstr(rx_buf, "\r\n\r\n");
+						int64_t hdr_deadline = k_uptime_get() + 500;
+						while (!hdr_end && rlen < (int)sizeof(rx_buf) - 1 && k_uptime_get() < hdr_deadline) {
+							struct zsock_pollfd rpfd = { .fd = client_fd, .events = ZSOCK_POLLIN };
+							if (poll(&rpfd, 1, 50) > 0) {
+								int more = recv(client_fd, rx_buf + rlen, sizeof(rx_buf) - 1 - rlen, 0);
+								if (more <= 0) break;
+								rlen += more;
+								rx_buf[rlen] = '\0';
+								hdr_end = strstr(rx_buf, "\r\n\r\n");
+							}
+						}
+
+						int content_len = 0;
+						if (hdr_end) {
+							const char *cl = strstr(rx_buf, "Content-Length:");
+							if (!cl) cl = strstr(rx_buf, "content-length:");
+							if (cl && cl < hdr_end) {
+								content_len = atoi(cl + 15);
+							}
+						}
+
+						if (!hdr_end || content_len <= 0 || content_len > (1792 * 1024)) {
+							const char *bad = "HTTP/1.1 400 Bad Request\r\nContent-Length: 23\r\nConnection: close\r\n\r\nInvalid OTA image size\n";
+							send_all(client_fd, bad, strlen(bad));
+							close(client_fd);
+							continue;
+						}
+
+						int hdr_len = (int)(hdr_end - rx_buf) + 4;
+						struct flash_img_context ota_ctx;
+						int ota_rc = flash_img_init(&ota_ctx);
+						int total_rx = 0;
+						printk("[OTA] Receiving %d bytes into slot1...\n", content_len);
+
+						int initial_body = rlen - hdr_len;
+						if (ota_rc == 0 && initial_body > 0) {
+							int to_write = (initial_body > content_len) ? content_len : initial_body;
+							ota_rc = flash_img_buffered_write(&ota_ctx, (const uint8_t *)(rx_buf + hdr_len),
+							                                  (size_t)to_write, false);
+							total_rx += to_write;
+						}
+
+						static uint8_t ota_chunk[1024];
+						while (ota_rc == 0 && total_rx < content_len) {
+							struct zsock_pollfd opfd = { .fd = client_fd, .events = ZSOCK_POLLIN };
+							int pr = poll(&opfd, 1, 5000);
+							if (pr <= 0) {
+								ota_rc = -ETIMEDOUT;
+								break;
+							}
+							int rem = content_len - total_rx;
+							int want = (rem > (int)sizeof(ota_chunk)) ? (int)sizeof(ota_chunk) : rem;
+							int n = recv(client_fd, ota_chunk, (size_t)want, 0);
+							if (n <= 0) {
+								ota_rc = -EIO;
+								break;
+							}
+							ota_rc = flash_img_buffered_write(&ota_ctx, ota_chunk, (size_t)n, false);
+							total_rx += n;
+						}
+
+						if (ota_rc == 0) {
+							ota_rc = flash_img_buffered_write(&ota_ctx, NULL, 0, true);
+						}
+
+						if (ota_rc == 0) {
+							ota_rc = boot_request_upgrade(BOOT_UPGRADE_TEST);
+						}
+
+						if (ota_rc == 0) {
+							printk("[OTA] Wrote %d bytes, upgrade requested! Rebooting...\n", total_rx);
+							char ok_body[96];
+							int blen = snprintf(ok_body, sizeof(ok_body),
+							                    "{\"status\":\"ok\",\"bytes\":%d,\"rebooting\":true}\r\n", total_rx);
+							char ok_hdr[160];
+							int hlen = snprintf(ok_hdr, sizeof(ok_hdr),
+							                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
+							                    blen);
+							send_all(client_fd, ok_hdr, hlen);
+							send_all(client_fd, ok_body, blen);
+							k_msleep(200);
+							close(client_fd);
+
+							k_mutex_lock(&sdcard_fs_mutex, K_FOREVER);
+							if (g_csv_file_is_open) {
+								fs_sync(&g_csv_file);
+							}
+							k_mutex_unlock(&sdcard_fs_mutex);
+							sys_reboot(SYS_REBOOT_COLD);
+						} else {
+							printk("[OTA] Failed (rc=%d, rx=%d/%d)\n", ota_rc, total_rx, content_len);
+							const char *err = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 17\r\nConnection: close\r\n\r\nOTA write failed\n";
+							send_all(client_fd, err, strlen(err));
+							close(client_fd);
+						}
+						continue;
+					} else if (strncmp(rx_buf, "POST ", 5) == 0) {
 						int64_t rx_deadline = k_uptime_get() + 200;
 						while (rlen < (int)sizeof(rx_buf) - 1) {
 							char *hdr_end = strstr(rx_buf, "\r\n\r\n");
@@ -3169,45 +3206,6 @@ static void wifi_http_thread_fn(void *p1, void *p2, void *p3)
 					const char *res = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"status\":\"ok\"}";
 					send_all(client_fd, res, strlen(res));
 					close(client_fd);
-				} else if (strncmp(rx_buf, "POST /api/throttle/config", 25) == 0 ||
-				           strncmp(rx_buf, "GET /api/throttle/config", 24) == 0) {
-					k_spinlock_key_t pkey = k_spin_lock(&profile_spinlock);
-					if (strstr(rx_buf, "enabled=") || strstr(rx_buf, "max_drop=")) {
-						int en = get_query_param_int(rx_buf, "enabled", g_throttle_cfg.enabled);
-						int md = get_query_param_int(rx_buf, "max_drop", g_throttle_cfg.max_drop_pct);
-						int sl = get_query_param_int(rx_buf, "slope", g_throttle_cfg.slope_pct_per_sec);
-						int rr = get_query_param_int(rx_buf, "rpm_rise", g_throttle_cfg.rpm_rise_pct);
-						int cd = get_query_param_int(rx_buf, "curr_drop", g_throttle_cfg.curr_drop_pct);
-						int co = get_query_param_int(rx_buf, "cooldown", g_throttle_cfg.cooldown_sec);
-
-						if (md < 0) md = 0; else if (md > 100) md = 100;
-						if (sl < 1) sl = 1; else if (sl > 100) sl = 100;
-						if (rr < 1) rr = 1; else if (rr > 200) rr = 200;
-						if (cd < 1) cd = 1; else if (cd > 100) cd = 100;
-						if (co < 1) co = 1; else if (co > 120) co = 120;
-
-						g_throttle_cfg.enabled = en ? 1 : 0;
-						g_throttle_cfg.max_drop_pct = (uint8_t)md;
-						g_throttle_cfg.slope_pct_per_sec = (uint8_t)sl;
-						g_throttle_cfg.rpm_rise_pct = (uint8_t)rr;
-						g_throttle_cfg.curr_drop_pct = (uint8_t)cd;
-						g_throttle_cfg.cooldown_sec = (uint8_t)co;
-						g_throttle_log_pending = true;
-					}
-					pwm_throttle_ctrl_t tc = g_throttle_cfg;
-					k_spin_unlock(&profile_spinlock, pkey);
-
-					char body[160];
-					int blen = snprintf(body, sizeof(body),
-					                    "{\"enabled\":%u,\"max_drop\":%u,\"slope\":%u,\"rpm_rise\":%u,\"curr_drop\":%u,\"cooldown\":%u}\r\n",
-					                    tc.enabled, tc.max_drop_pct, tc.slope_pct_per_sec,
-					                    tc.rpm_rise_pct, tc.curr_drop_pct, tc.cooldown_sec);
-					char hdr[160];
-					int hlen = snprintf(hdr, sizeof(hdr),
-					                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: %d\r\nConnection: close\r\n\r\n", blen);
-					send_all(client_fd, hdr, hlen);
-					send_all(client_fd, body, blen);
-					close(client_fd);
 				} else if (strncmp(rx_buf, "POST /api/reboot", 16) == 0 ||
 				           strncmp(rx_buf, "POST /api/reset", 15) == 0 ||
 				           strncmp(rx_buf, "GET /api/reboot", 15) == 0) {
@@ -3294,11 +3292,9 @@ static void wifi_http_thread_fn(void *p1, void *p2, void *p3)
 
 			char sse_data[420];
 			int sse_len = snprintf(sse_data, sizeof(sse_data),
-			                       "data: {\"id\":%u,\"rpm\":%u,\"pwm\":%u,\"stage\":%u,\"prof_sec\":%u,\"prof_tot\":%u,\"throt\":%u,\"throt_drop\":%u,\"throt_brpm\":%u,\"throt_bma\":%d,\"temp\":%d.%d,\"volt\":%u.%02u,\"curr\":%d,\"uptime\":%lld,\"time\":\"%s\",\"clients\":%d,\"ntp\":%s,\"cl_ok\":%d,\"cl_pwr\":%u,\"cl_bpwr\":%u,\"cl_rpm\":%u,\"cl_brpm\":%u,\"cl_dp\":%d,\"cl_dr\":%d}\n\n",
+			                       "data: {\"id\":%u,\"rpm\":%u,\"pwm\":%u,\"stage\":%u,\"prof_sec\":%u,\"prof_tot\":%u,\"temp\":%d.%d,\"volt\":%u.%02u,\"curr\":%d,\"uptime\":%lld,\"time\":\"%s\",\"clients\":%d,\"ntp\":%s,\"cl_ok\":%d,\"cl_pwr\":%u,\"cl_bpwr\":%u,\"cl_rpm\":%u,\"cl_brpm\":%u,\"cl_dp\":%d,\"cl_dr\":%d}\n\n",
 			                       cur.sample_id, cur.motor_rpm, cur.pwm_pct, cur.profile_stage,
 			                       cur.profile_elapsed_sec, cur.profile_total_sec,
-			                       cur.throttle_active, cur.throttle_drop_pct,
-			                       cur.throttle_base_rpm, cur.throttle_base_ma,
 			                       cur.temp_mc / 1000, abs(cur.temp_mc % 1000) / 100,
 			                       cur.bus_mv / 1000, (cur.bus_mv % 1000) / 10,
 			                       cur.current_ma, (long long)cur.uptime_ms, cur.iso_time,
@@ -3510,6 +3506,11 @@ int main(void)
 	printk("Waveshare ESP32-C6-LCD-1.47 Unified Real-Time Motor Engine\n");
 	printk("Target: esp32c6_lcd_1_47/esp32c6/hpcore (RISC-V 160MHz)\n");
 	printk("=================================================================\n");
+
+	if (!boot_is_img_confirmed()) {
+		int rc = boot_write_img_confirmed();
+		printk("[OTA] Confirmed running MCUboot image (rc=%d)\n", rc);
+	}
 
 	const struct device *const timer_dev = DEVICE_DT_GET(TIMER_NODE);
 	if (!timer_dev || !device_is_ready(timer_dev)) {
