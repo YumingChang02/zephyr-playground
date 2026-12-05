@@ -96,9 +96,9 @@ typedef struct {
 
 #define DEFAULT_CL_START_PWM_PCT    80
 #define DEFAULT_CL_LOWER_CLIP_PCT   25
-#define DEFAULT_CL_CHECK_SEC        5
+#define DEFAULT_CL_CHECK_SEC        10
 #define DEFAULT_CL_GAIN_DOWN_PCT    5
-#define DEFAULT_CL_DN_THRESH_PCT    25
+#define DEFAULT_CL_DN_THRESH_PCT    30
 #define DEFAULT_CL_CAL_RPM_SHIFT    0
 #define DEFAULT_CL_CAL_PWR_SHIFT    0
 #define DEFAULT_CL_RPM_DROP_PCT     3

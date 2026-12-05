@@ -26,6 +26,7 @@
 #include <zephyr/sys/reboot.h>
 #include <zephyr/dfu/mcuboot.h>
 #include <zephyr/dfu/flash_img.h>
+#include <zephyr/storage/flash_map.h>
 #include <zephyr/spinlock.h>
 #include <ff.h>
 
@@ -79,10 +80,10 @@
 #define PRIORITY_MOTOR_SPEED            2   /* Real-time PWM & FG Counter */
 #define PRIORITY_SENSOR                 4   /* INA219 Aggregator */
 #define PRIORITY_DISPLAY                5   /* ST7789 LCD Engine */
-#define PRIORITY_SD_LOGGER              7   /* FAT32 File Logger */
 #define PRIORITY_WIFI_HTTP              8   /* Web Server & SSE Streaming */
-#define PRIORITY_DOWNLOAD               9   /* Background Non-blocking Download */
-#define PRIORITY_NTP                    10  /* Background Clock Sync */
+#define PRIORITY_SD_LOGGER              9   /* FAT32 File Logger (below HTTP/SSE) */
+#define PRIORITY_DOWNLOAD               10  /* Background Non-blocking Download */
+#define PRIORITY_NTP                    11  /* Background Clock Sync */
 
 #define STACK_MOTOR_SPEED               3072
 #define STACK_SENSOR                    3072
@@ -102,7 +103,7 @@
 #define PWM_MOTOR_NODE  DT_ALIAS(motor_pwm)
 #define FG_PIN_NODE     DT_ALIAS(fg_pin)
 #define LCD_BL_PWM_NODE DT_ALIAS(lcd_bl_pwm)
-#define LCD_BL_PCT      10
+#define LCD_BL_PCT      5
 
 static const struct pwm_dt_spec pwm_motor  = PWM_DT_SPEC_GET(PWM_MOTOR_NODE);
 static const struct pwm_dt_spec pwm_lcd_bl = PWM_DT_SPEC_GET(LCD_BL_PWM_NODE);
@@ -346,26 +347,56 @@ static void get_formatted_time(char *iso_buf, size_t iso_len, char *date_buf, si
 	}
 }
 
-/* Helper to reliably send all bytes across a TCP socket with non-blocking retry */
+/* Helper to reliably send all bytes across a TCP socket with bounded timeout */
 static int send_all(int sock, const void *buf, size_t len)
 {
 	const char *p = (const char *)buf;
+	int64_t deadline = k_uptime_get() + 3000;
+
 	while (len > 0) {
-		int sent = send(sock, p, len, 0);
-		if (sent <= 0) {
-			if (errno == EAGAIN || errno == EWOULDBLOCK) {
-				k_msleep(1);
+		struct zsock_pollfd spfd = {
+			.fd = sock,
+			.events = ZSOCK_POLLOUT | ZSOCK_POLLERR | ZSOCK_POLLHUP,
+			.revents = 0,
+		};
+		int64_t rem_ms = deadline - k_uptime_get();
+		if (rem_ms <= 0) {
+			return -1;
+		}
+		int pr = poll(&spfd, 1, (int)(rem_ms > 200 ? 200 : rem_ms));
+		if (pr < 0) {
+			if (errno == EINTR) {
 				continue;
 			}
 			return -1;
 		}
+		if (pr == 0) {
+			continue;
+		}
+		if (spfd.revents & (ZSOCK_POLLERR | ZSOCK_POLLHUP | ZSOCK_POLLNVAL)) {
+			return -1;
+		}
+
+		int sent = send(sock, p, len, ZSOCK_MSG_DONTWAIT);
+		if (sent < 0) {
+			if (errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOBUFS) {
+				k_msleep(2);
+				continue;
+			}
+			return -1;
+		}
+		if (sent == 0) {
+			return -1;
+		}
 		p += sent;
 		len -= sent;
+		/* Refresh deadline whenever forward progress is made */
+		deadline = k_uptime_get() + 3000;
 	}
 	return 0;
 }
 
-/* Non-blocking SSE pusher: skips frame on transient backpressure without dropping client */
+/* Non-blocking SSE pusher: skips frame on transient backpressure, drops corrupted partial frames */
 static int send_sse_frame(int sock, const void *buf, size_t len)
 {
 	int sent = send(sock, buf, len, ZSOCK_MSG_DONTWAIT);
@@ -374,6 +405,10 @@ static int send_sse_frame(int sock, const void *buf, size_t len)
 			return 0; /* Transient full queue, skip without disconnecting */
 		}
 		return -1; /* Fatal socket disconnect */
+	}
+	if ((size_t)sent != len) {
+		/* Partial SSE frame corrupts the stream; close so EventSource reconnects cleanly */
+		return -1;
 	}
 	return 1;
 }
@@ -2127,9 +2162,12 @@ static const char INDEX_HTML[] =
 "const o1=document.createElement('option');o1.value=f.name;"
 "o1.textContent=f.name+' ('+sz+')'+(f.is_today?' [Today]':'');"
 "if(curDl?f.name===curDl:f.is_today)o1.selected=true;dl.appendChild(o1);"
+"const fnLower=f.name.toLowerCase();"
+"if(fnLower!=='air_cal.csv'&&fnLower!=='water_cal.csv'){"
 "const o2=document.createElement('option');o2.value=f.name;"
 "o2.textContent=f.name+' ('+sz+')'+(f.is_today?' [Today: Recreate]':'');"
 "if(f.name===curCl)o2.selected=true;cl.appendChild(o2);"
+"}"
 "});"
 "}).catch(e=>{}).finally(()=>{"
 "if(btn){btn.innerHTML='&#x21BB; Refresh';btn.disabled=false;}"
@@ -2593,7 +2631,11 @@ static void wifi_mgmt_event_handler(struct net_mgmt_event_callback *cb,
 			if (net_addr_pton(AF_INET, CONFIG_APP_STATIC_IP, &ip_addr) == 0) {
 				net_if_ipv4_addr_rm(iface, &ip_addr);
 			}
+		} else {
+			net_dhcpv4_stop(iface);
 		}
+#else
+		net_dhcpv4_stop(iface);
 #endif
 		break;
 	}
@@ -2683,37 +2725,54 @@ static void wifi_http_thread_fn(void *p1, void *p2, void *p3)
 	for (int i = 0; i < MAX_SSE_CLIENTS; i++) {
 		sse_clients[i].fd = -1;
 		sse_clients[i].last_sent_id = 0;
+		sse_clients[i].connect_seq = 0;
+		sse_clients[i].fail_cnt = 0;
 	}
 
 	int server_fd = -1;
-
-	/* Pre-configure static IP on interface so driver adopts it immediately */
-	if (iface) {
-		apply_static_ip_if_configured(iface);
-	}
 
 	last_reconnect_attempt = k_uptime_get();
 
 	/* Trigger initial connection attempt */
 	trigger_wifi_connect();
 
+	uint32_t wifi_retry_fail_cnt = 0;
+
 	while (1) {
 		int64_t now = k_uptime_get();
 
 		/* Auto-reconnect supervisor: non-blocking, guarded against overlapping connection attempts */
-		if (!wifi_connected) {
+		if (wifi_connected) {
+			wifi_retry_fail_cnt = 0;
+		} else {
 			if (wifi_connecting) {
 				/* Watchdog: If in-flight connection has been waiting > 15s without driver callback, reset driver state */
 				if (now - last_connect_start_ms > 15000) {
 					printk("[Wi-Fi] Connection attempt timed out (15s). Resetting driver state...\n");
 					net_mgmt(NET_REQUEST_WIFI_DISCONNECT, iface, NULL, 0);
 					wifi_connecting = false;
+					wifi_retry_fail_cnt++;
 					last_reconnect_attempt = now;
 				}
 			} else {
-				/* If disconnected and idle, retry every 10 seconds */
-				if (now - last_reconnect_attempt > 10000) {
+				if (wifi_retry_fail_cnt >= 10U) {
+					printk("[Wi-Fi] %u consecutive reconnect failures -> rebooting to reset radio...\n",
+					       wifi_retry_fail_cnt);
+					k_msleep(200);
+					sys_reboot(SYS_REBOOT_COLD);
+				}
+				/* Spaced backoff: 10s, 20s, 30s, 60s max to prevent AP log clutter */
+				int64_t backoff_ms = 10000LL;
+				if (wifi_retry_fail_cnt >= 4U) {
+					backoff_ms = 60000LL;
+				} else if (wifi_retry_fail_cnt >= 2U) {
+					backoff_ms = 30000LL;
+				} else if (wifi_retry_fail_cnt >= 1U) {
+					backoff_ms = 20000LL;
+				}
+				if (now - last_reconnect_attempt > backoff_ms) {
 					last_reconnect_attempt = now;
+					wifi_retry_fail_cnt++;
 					trigger_wifi_connect();
 				}
 			}
@@ -2721,12 +2780,7 @@ static void wifi_http_thread_fn(void *p1, void *p2, void *p3)
 
 		/* If disconnected or IP lost, clean up dead client sockets */
 		if (!wifi_has_ip) {
-			for (int i = 0; i < MAX_SSE_CLIENTS; i++) {
-				if (sse_clients[i].fd >= 0) {
-					close(sse_clients[i].fd);
-					sse_clients[i].fd = -1;
-				}
-			}
+			close_all_sse_clients();
 			if (server_fd >= 0) {
 				close(server_fd);
 				server_fd = -1;
@@ -2786,11 +2840,13 @@ static void wifi_http_thread_fn(void *p1, void *p2, void *p3)
 
 		int poll_ret = poll(pfd, num_fds, 100);
 
-		if (poll_ret > 0 && (pfd[0].revents & (ZSOCK_POLLERR | ZSOCK_POLLHUP))) {
-			printk("[HTTP Server] Server listening socket error, recycling...\n");
+		if (poll_ret > 0 && (pfd[0].revents & (ZSOCK_POLLERR | ZSOCK_POLLHUP | ZSOCK_POLLNVAL))) {
+			printk("[HTTP Server] Server listening socket error, recycling server & SSE sockets...\n");
+			close_all_sse_clients();
 			close(server_fd);
 			server_fd = -1;
-			break;
+			k_sleep(K_MSEC(250));
+			continue;
 		}
 
 		if (poll_ret > 0 && (pfd[0].revents & ZSOCK_POLLIN)) {
@@ -2799,8 +2855,25 @@ static void wifi_http_thread_fn(void *p1, void *p2, void *p3)
 			int client_fd = accept(server_fd, (struct sockaddr *)&client_addr, &client_len);
 
 			if (client_fd >= 0) {
-				char rx_buf[1536] = {0};
-				int rlen = recv(client_fd, rx_buf, sizeof(rx_buf) - 1, 0);
+				static char rx_buf[1536];
+				rx_buf[0] = '\0';
+
+				struct zsock_pollfd init_pfd = {
+					.fd = client_fd,
+					.events = ZSOCK_POLLIN | ZSOCK_POLLERR | ZSOCK_POLLHUP,
+					.revents = 0,
+				};
+				int init_pr = poll(&init_pfd, 1, 1000);
+				if (init_pr <= 0 || (init_pfd.revents & (ZSOCK_POLLERR | ZSOCK_POLLHUP | ZSOCK_POLLNVAL))) {
+					close(client_fd);
+					continue;
+				}
+
+				int rlen = recv(client_fd, rx_buf, sizeof(rx_buf) - 1, ZSOCK_MSG_DONTWAIT);
+				if (rlen <= 0) {
+					close(client_fd);
+					continue;
+				}
 				if (rlen > 0) {
 					rx_buf[rlen] = '\0';
 					if (strncmp(rx_buf, "POST /api/ota", 13) == 0) {
@@ -2835,7 +2908,8 @@ static void wifi_http_thread_fn(void *p1, void *p2, void *p3)
 						}
 
 						int hdr_len = (int)(hdr_end - rx_buf) + 4;
-						struct flash_img_context ota_ctx;
+						static struct flash_img_context ota_ctx;
+						memset(&ota_ctx, 0, sizeof(ota_ctx));
 						int ota_rc = flash_img_init(&ota_ctx);
 						int total_rx = 0;
 						printk("[OTA] Receiving %d bytes into slot1...\n", content_len);
@@ -2876,6 +2950,11 @@ static void wifi_http_thread_fn(void *p1, void *p2, void *p3)
 
 						if (ota_rc == 0) {
 							ota_rc = flash_img_buffered_write(&ota_ctx, NULL, 0, true);
+						}
+
+						if (ota_ctx.flash_area != NULL) {
+							flash_area_close(ota_ctx.flash_area);
+							ota_ctx.flash_area = NULL;
 						}
 
 						if (ota_rc == 0) {
@@ -2955,11 +3034,17 @@ static void wifi_http_thread_fn(void *p1, void *p2, void *p3)
 					                  "Cache-Control: no-cache\r\n"
 					                  "Connection: keep-alive\r\n"
 					                  "Access-Control-Allow-Origin: *\r\n\r\n";
-					send_all(client_fd, hdr, strlen(hdr));
+					if (send_all(client_fd, hdr, strlen(hdr)) < 0) {
+						close(client_fd);
+						continue;
+					}
 
 					int slot = -1;
 					for (int i = 0; i < MAX_SSE_CLIENTS; i++) {
-						if (sse_clients[i].fd < 0) { slot = i; break; }
+						if (sse_clients[i].fd < 0) {
+							slot = i;
+							break;
+						}
 					}
 						if (slot >= 0) {
 						int one = 1;
@@ -3285,16 +3370,14 @@ static void wifi_http_thread_fn(void *p1, void *p2, void *p3)
 				int cfd = sse_clients[c_idx].fd;
 				if (cfd < 0) continue;
 
-				if (pfd[k].revents & (ZSOCK_POLLERR | ZSOCK_POLLHUP)) {
-					close(cfd);
-					sse_clients[c_idx].fd = -1;
+				if (pfd[k].revents & (ZSOCK_POLLERR | ZSOCK_POLLHUP | ZSOCK_POLLNVAL)) {
+					close_sse_slot(c_idx);
 				} else if (pfd[k].revents & ZSOCK_POLLIN) {
 					char dummy[16];
 					int r = recv(cfd, dummy, sizeof(dummy), ZSOCK_MSG_DONTWAIT);
 					if (r <= 0) {
 						if (r == 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) {
-							close(cfd);
-							sse_clients[c_idx].fd = -1;
+							close_sse_slot(c_idx);
 						}
 					}
 				}
@@ -3334,6 +3417,37 @@ static void wifi_http_thread_fn(void *p1, void *p2, void *p3)
 			for (int i = 0; i < MAX_SSE_CLIENTS; i++) {
 				if (sse_clients[i].fd >= 0 && sse_clients[i].last_sent_id != cur.sample_id) {
 					int r = send_sse_frame(sse_clients[i].fd, sse_data, sse_len);
+					if (r < 0) {
+						close_sse_slot(i);
+					} else if (r == 0) {
+						sse_clients[i].fail_cnt++;
+						if (sse_clients[i].fail_cnt >= 10U) {
+							close_sse_slot(i);
+						}
+					} else {
+						sse_clients[i].fail_cnt = 0;
+						sse_clients[i].last_sent_id = cur.sample_id;
+					}
+				}
+			}
+		}
+
+		uint32_t cal_rev = g_cal_rev;
+		bool need_cal = false;
+		for (int i = 0; i < MAX_SSE_CLIENTS; i++) {
+			if (sse_clients[i].fd >= 0 && sse_clients[i].last_cal_rev != cal_rev) {
+				need_cal = true;
+				break;
+			}
+		}
+		if (need_cal) {
+			static char cal_sse[1536];
+			int pos = snprintf(cal_sse, sizeof(cal_sse), "event: cal\ndata: ");
+			pos += build_cal_json(cal_sse + pos, sizeof(cal_sse) - pos - 4);
+			pos += snprintf(cal_sse + pos, sizeof(cal_sse) - pos, "\n\n");
+			for (int i = 0; i < MAX_SSE_CLIENTS; i++) {
+				if (sse_clients[i].fd >= 0 && sse_clients[i].last_cal_rev != cal_rev) {
+					int r = send_all(sse_clients[i].fd, cal_sse, pos);
 					if (r < 0) {
 						close(sse_clients[i].fd);
 						sse_clients[i].fd = -1;
