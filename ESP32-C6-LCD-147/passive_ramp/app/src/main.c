@@ -23,10 +23,6 @@
 #include <zephyr/net/sntp.h>
 #include <zephyr/sys/printk.h>
 #include <zephyr/sys/byteorder.h>
-#include <zephyr/sys/reboot.h>
-#include <zephyr/dfu/mcuboot.h>
-#include <zephyr/dfu/flash_img.h>
-#include <zephyr/storage/flash_map.h>
 #include <zephyr/spinlock.h>
 #include <ff.h>
 
@@ -80,10 +76,10 @@
 #define PRIORITY_MOTOR_SPEED            2   /* Real-time PWM & FG Counter */
 #define PRIORITY_SENSOR                 4   /* INA219 Aggregator */
 #define PRIORITY_DISPLAY                5   /* ST7789 LCD Engine */
+#define PRIORITY_SD_LOGGER              7   /* FAT32 File Logger */
 #define PRIORITY_WIFI_HTTP              8   /* Web Server & SSE Streaming */
-#define PRIORITY_SD_LOGGER              9   /* FAT32 File Logger (below HTTP/SSE) */
-#define PRIORITY_DOWNLOAD               10  /* Background Non-blocking Download */
-#define PRIORITY_NTP                    11  /* Background Clock Sync */
+#define PRIORITY_DOWNLOAD               9   /* Background Non-blocking Download */
+#define PRIORITY_NTP                    10  /* Background Clock Sync */
 
 #define STACK_MOTOR_SPEED               3072
 #define STACK_SENSOR                    3072
@@ -103,7 +99,7 @@
 #define PWM_MOTOR_NODE  DT_ALIAS(motor_pwm)
 #define FG_PIN_NODE     DT_ALIAS(fg_pin)
 #define LCD_BL_PWM_NODE DT_ALIAS(lcd_bl_pwm)
-#define LCD_BL_PCT      5
+#define LCD_BL_PCT      30
 
 static const struct pwm_dt_spec pwm_motor  = PWM_DT_SPEC_GET(PWM_MOTOR_NODE);
 static const struct pwm_dt_spec pwm_lcd_bl = PWM_DT_SPEC_GET(LCD_BL_PWM_NODE);
@@ -122,6 +118,10 @@ typedef struct {
 	uint8_t  stage;
 	uint16_t elapsed_sec;
 	uint16_t total_sec;
+	uint8_t  throttle_active;
+	uint8_t  throttle_drop_pct;
+	uint16_t throttle_base_rpm;
+	int16_t  throttle_base_ma;
 	int64_t  uptime_ms;
 	uint32_t sample_id;
 } motor_speed_sample_t;
@@ -196,34 +196,41 @@ static volatile uint32_t g_prof_ctrl_rx_count = 0;
 static volatile uint8_t  g_last_ctrl_action = PWM_ACTION_START_PROFILE;
 static volatile uint8_t  g_last_ctrl_manual_pwm = 0;
 
+static pwm_throttle_ctrl_t g_throttle_cfg = {
+	.enabled = DEFAULT_THROTTLE_ENABLED,
+	.max_drop_pct = DEFAULT_THROTTLE_MAX_DROP_PCT,
+	.slope_pct_per_sec = DEFAULT_THROTTLE_SLOPE_PCT_S,
+	.rpm_rise_pct = DEFAULT_THROTTLE_RPM_RISE_PCT,
+	.curr_drop_pct = DEFAULT_THROTTLE_CURR_DROP_PCT,
+	.cooldown_sec = DEFAULT_THROTTLE_COOLDOWN_SEC,
+};
+static volatile bool     g_throttle_log_pending = false;
+
 static closed_loop_ctrl_t g_closed_loop_cfg = {
-	.start_pwm_pct = DEFAULT_CL_START_PWM_PCT,
+	.enabled = DEFAULT_CL_ENABLED,
+	.target_max_pct = DEFAULT_CL_TARGET_MAX_PCT,
 	.lower_clip_pct = DEFAULT_CL_LOWER_CLIP_PCT,
-	.check_sec = DEFAULT_CL_CHECK_SEC,
+	.start_pwm_pct = DEFAULT_CL_START_PWM_PCT,
+	.check_up_sec = DEFAULT_CL_CHECK_UP_SEC,
+	.check_down_sec = DEFAULT_CL_CHECK_DOWN_SEC,
+	.gain_up_pct = DEFAULT_CL_GAIN_UP_PCT,
 	.gain_down_pct = DEFAULT_CL_GAIN_DOWN_PCT,
+	.up_thresh_pct = DEFAULT_CL_UP_THRESH_PCT,
 	.dn_thresh_pct = DEFAULT_CL_DN_THRESH_PCT,
 	.cal_rpm_shift_pct = DEFAULT_CL_CAL_RPM_SHIFT,
 	.cal_pwr_shift_pct = DEFAULT_CL_CAL_PWR_SHIFT,
 	.rpm_drop_pct = DEFAULT_CL_RPM_DROP_PCT,
-	.dead_detect_sec = DEFAULT_CL_DEAD_DETECT_SEC,
-	.stage_total_sec = DEFAULT_CL_STAGE_TOTAL_SEC,
-	.cutoff_sec = DEFAULT_CL_CUTOFF_SEC,
 };
 
-static cal_data_t g_air_cal = { .valid = false, .max_rpm_103_ceil = CONFIG_APP_MAX_FG_RPM };
-static cal_data_t g_water_cal = { .valid = false, .max_rpm_103_ceil = CONFIG_APP_MAX_FG_RPM };
+static air_cal_data_t g_air_cal = { .valid = false, .max_rpm_103_ceil = CONFIG_APP_MAX_FG_RPM };
 static volatile bool g_air_cal_requested = false;
 static volatile bool g_air_cal_active = false;
-static volatile bool g_water_cal_requested = false;
-static volatile bool g_water_cal_active = false;
-static volatile uint8_t g_cal_step_idx = 0;
+static volatile uint8_t g_air_cal_step_idx = 0;
 
-static void air_cal_compute_max_rpm(cal_data_t *cal);
-static bool cal_save_sd(const char *path, const cal_data_t *cal);
-static void cal_load_sd(const char *path, cal_data_t *cal);
+static void air_cal_compute_max_rpm(void);
+static bool air_cal_save_sd(void);
 static int sd_format_and_remount(void);
-static bool air_cal_lookup(uint32_t pwm_pct, uint32_t *out_rpm, uint32_t *out_pwr_mw);
-static bool water_cal_lookup(uint32_t pwm_pct, uint32_t *out_rpm, uint32_t *out_pwr_mw);
+static bool air_cal_lookup(uint32_t pwm_pct, bool ramp_up, uint32_t *out_rpm, uint32_t *out_pwr_mw);
 
 /* Real-Time Display Shared Values */
 static volatile uint32_t g_disp_pwm_pct = 0;
@@ -244,48 +251,8 @@ static char wifi_ip_addr[16] = "0.0.0.0";
 typedef struct {
 	int fd;
 	uint32_t last_sent_id;
-	uint32_t last_cal_rev;
 } sse_client_t;
-
-static volatile uint32_t g_cal_rev = 1;
 static sse_client_t sse_clients[MAX_SSE_CLIENTS];
-
-static int build_cal_json(char *buf, size_t max_len)
-{
-	uint32_t cal_start = (g_closed_loop_cfg.start_pwm_pct / AIR_CAL_STEP_PCT) * AIR_CAL_STEP_PCT;
-	if (cal_start > 100U) cal_start = 100U;
-	if (cal_start < AIR_CAL_MIN_PCT) cal_start = AIR_CAL_MIN_PCT;
-	uint32_t total_steps = ((cal_start - AIR_CAL_MIN_PCT) / AIR_CAL_STEP_PCT) + 1U;
-
-	int pos = snprintf(buf, max_len,
-		"{\"valid\":%s,\"active\":%s,\"water_valid\":%s,\"water_active\":%s,"
-		"\"step\":%u,\"total_steps\":%u,\"max_rpm_103_ceil\":%u,"
-		"\"cl\":{\"start_pwm_pct\":%u,\"lower_clip_pct\":%u,\"check_sec\":%u,"
-		"\"gain_down_pct\":%u,\"dn_thresh_pct\":%d,\"cal_rpm_shift_pct\":%d,"
-		"\"cal_pwr_shift_pct\":%d,\"rpm_drop_pct\":%u,\"dead_detect_sec\":%u,\"stage_total_sec\":%u,\"cutoff_sec\":%u},"
-		"\"points\":[",
-		g_air_cal.valid ? "true" : "false",
-		g_air_cal_active ? "true" : "false",
-		g_water_cal.valid ? "true" : "false",
-		g_water_cal_active ? "true" : "false",
-		g_cal_step_idx, total_steps, g_air_cal.max_rpm_103_ceil,
-		g_closed_loop_cfg.start_pwm_pct, g_closed_loop_cfg.lower_clip_pct,
-		g_closed_loop_cfg.check_sec, g_closed_loop_cfg.gain_down_pct,
-		g_closed_loop_cfg.dn_thresh_pct, g_closed_loop_cfg.cal_rpm_shift_pct,
-		g_closed_loop_cfg.cal_pwr_shift_pct, g_closed_loop_cfg.rpm_drop_pct,
-		g_closed_loop_cfg.dead_detect_sec,
-		g_closed_loop_cfg.stage_total_sec, g_closed_loop_cfg.cutoff_sec);
-	for (int i = 0; i < AIR_CAL_POINTS && pos < (int)max_len - 128; i++) {
-		pos += snprintf(buf + pos, max_len - pos,
-			"%s{\"pwm\":%u,\"rpm\":%u,\"pwr\":%u,\"wrpm\":%u,\"wpwr\":%u}",
-			(i > 0) ? "," : "",
-			g_air_cal.pts[i].pwm_pct,
-			g_air_cal.pts[i].rpm, g_air_cal.pts[i].power,
-			g_water_cal.pts[i].rpm, g_water_cal.pts[i].power);
-	}
-	pos += snprintf(buf + pos, max_len - pos, "]}");
-	return pos;
-}
 
 /* Background CSV Download State */
 static K_SEM_DEFINE(download_start_sem, 0, 1);
@@ -347,56 +314,26 @@ static void get_formatted_time(char *iso_buf, size_t iso_len, char *date_buf, si
 	}
 }
 
-/* Helper to reliably send all bytes across a TCP socket with bounded timeout */
+/* Helper to reliably send all bytes across a TCP socket with non-blocking retry */
 static int send_all(int sock, const void *buf, size_t len)
 {
 	const char *p = (const char *)buf;
-	int64_t deadline = k_uptime_get() + 3000;
-
 	while (len > 0) {
-		struct zsock_pollfd spfd = {
-			.fd = sock,
-			.events = ZSOCK_POLLOUT | ZSOCK_POLLERR | ZSOCK_POLLHUP,
-			.revents = 0,
-		};
-		int64_t rem_ms = deadline - k_uptime_get();
-		if (rem_ms <= 0) {
-			return -1;
-		}
-		int pr = poll(&spfd, 1, (int)(rem_ms > 200 ? 200 : rem_ms));
-		if (pr < 0) {
-			if (errno == EINTR) {
+		int sent = send(sock, p, len, 0);
+		if (sent <= 0) {
+			if (errno == EAGAIN || errno == EWOULDBLOCK) {
+				k_msleep(1);
 				continue;
 			}
-			return -1;
-		}
-		if (pr == 0) {
-			continue;
-		}
-		if (spfd.revents & (ZSOCK_POLLERR | ZSOCK_POLLHUP | ZSOCK_POLLNVAL)) {
-			return -1;
-		}
-
-		int sent = send(sock, p, len, ZSOCK_MSG_DONTWAIT);
-		if (sent < 0) {
-			if (errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOBUFS) {
-				k_msleep(2);
-				continue;
-			}
-			return -1;
-		}
-		if (sent == 0) {
 			return -1;
 		}
 		p += sent;
 		len -= sent;
-		/* Refresh deadline whenever forward progress is made */
-		deadline = k_uptime_get() + 3000;
 	}
 	return 0;
 }
 
-/* Non-blocking SSE pusher: skips frame on transient backpressure, drops corrupted partial frames */
+/* Non-blocking SSE pusher: skips frame on transient backpressure without dropping client */
 static int send_sse_frame(int sock, const void *buf, size_t len)
 {
 	int sent = send(sock, buf, len, ZSOCK_MSG_DONTWAIT);
@@ -405,10 +342,6 @@ static int send_sse_frame(int sock, const void *buf, size_t len)
 			return 0; /* Transient full queue, skip without disconnecting */
 		}
 		return -1; /* Fatal socket disconnect */
-	}
-	if ((size_t)sent != len) {
-		/* Partial SSE frame corrupts the stream; close so EventSource reconnects cleanly */
-		return -1;
 	}
 	return 1;
 }
@@ -498,15 +431,24 @@ static void motor_speed_thread_fn(void *p1, void *p2, void *p3)
 			cur_sub_ms = (uint32_t)(current_time_ms % 1000ULL);
 		}
 
-		/* Read current profile configuration */
+		/* Read current profile and throttle configuration */
 		k_spinlock_key_t pkey = k_spin_lock(&profile_spinlock);
 		pwm_profile_ctrl_t cfg = g_prof_cfg;
+		pwm_throttle_ctrl_t throt_cfg = g_throttle_cfg;
 		bool prof_log_pending = g_prof_log_pending;
 		g_prof_log_pending = false;
+		bool throt_log_pending = g_throttle_log_pending;
+		g_throttle_log_pending = false;
 		uint32_t ctrl_rx_cnt = g_prof_ctrl_rx_count;
 		uint8_t last_action = g_last_ctrl_action;
 		uint8_t last_manual = g_last_ctrl_manual_pwm;
 		k_spin_unlock(&profile_spinlock, pkey);
+
+		if (throt_log_pending) {
+			printk("[Thread 1] Throttle Cfg: en=%u max_drop=%u%% slope=%u%%/s rpm_rise=%u%% curr_drop=%u%% cooldown=%us\n",
+			       throt_cfg.enabled, throt_cfg.max_drop_pct, throt_cfg.slope_pct_per_sec,
+			       throt_cfg.rpm_rise_pct, throt_cfg.curr_drop_pct, throt_cfg.cooldown_sec);
+		}
 
 		if (prof_log_pending) {
 			const char *act_str = "UNKNOWN";
@@ -523,14 +465,20 @@ static void motor_speed_thread_fn(void *p1, void *p2, void *p3)
 		uint32_t target_pwm = 0;
 		uint8_t stage = PROFILE_STAGE_IDLE;
 		uint16_t prof_elapsed = 0;
-		uint32_t total = (uint32_t)g_closed_loop_cfg.stage_total_sec;
-		if (total == 0) total = 90;
+		uint32_t t1 = cfg.t_low_sec;
+		uint32_t t2 = cfg.t_up_sec;
+		uint32_t t3 = cfg.t_high_sec;
+		uint32_t t4 = cfg.t_drop_sec;
+		uint32_t pL = cfg.p_low_pct;
+		uint32_t pH = cfg.p_high_pct;
+		uint32_t total = t1 + t2 + t3 + t4;
 		g_prof_total_sec = (uint16_t)total;
 
-		if (cfg.action == PWM_ACTION_START_PROFILE || cfg.action == PWM_ACTION_SET_CONFIG_ONLY) {
+		if ((cfg.action == PWM_ACTION_START_PROFILE || cfg.action == PWM_ACTION_SET_CONFIG_ONLY) &&
+		    (!g_closed_loop_cfg.enabled || g_air_cal.valid)) {
 			stage = PROFILE_STAGE_HIGH;
-			prof_elapsed = (uint16_t)(cur_sec_of_day % total);
-			target_pwm = g_closed_loop_cfg.start_pwm_pct;
+			prof_elapsed = (uint16_t)(total > 0 ? (cur_sec_of_day % total) : 0);
+			target_pwm = pH;
 		} else if (cfg.action == PWM_ACTION_MANUAL_PWM) {
 			stage = PROFILE_STAGE_IDLE;
 			prof_elapsed = 0;
@@ -541,19 +489,15 @@ static void motor_speed_thread_fn(void *p1, void *p2, void *p3)
 			target_pwm = 0;
 		}
 
-		/* Calibration Sweep (Air or Water) - overrides profile when active */
+		/* Air Calibration Sweep (overrides profile when active) */
 		static int64_t s_cal_step_start_ms = 0;
 		static uint64_t s_cal_rpm_sum = 0;
 		static uint64_t s_cal_pwr_sum = 0;
 		static uint32_t s_cal_samples = 0;
-		static bool s_cal_is_water = false;
-
 		if (g_air_cal_requested) {
 			g_air_cal_requested = false;
 			g_air_cal_active = true;
-			g_water_cal_active = false;
-			s_cal_is_water = false;
-			g_cal_step_idx = 0;
+			g_air_cal_step_idx = 0;
 			g_air_cal.valid = false;
 			memset(g_air_cal.pts, 0, sizeof(g_air_cal.pts));
 			s_cal_step_start_ms = current_time_ms;
@@ -561,35 +505,19 @@ static void motor_speed_thread_fn(void *p1, void *p2, void *p3)
 			s_cal_pwr_sum = 0;
 			s_cal_samples = 0;
 			sd_format_and_remount();
-			printk("[Thread 1] Air Calibration Started (Start PWM %u%% down to %u%% in %d%% steps)\n",
-			       g_closed_loop_cfg.start_pwm_pct, AIR_CAL_MIN_PCT, AIR_CAL_STEP_PCT);
-		} else if (g_water_cal_requested) {
-			g_water_cal_requested = false;
-			g_water_cal_active = true;
-			g_air_cal_active = false;
-			s_cal_is_water = true;
-			g_cal_step_idx = 0;
-			g_water_cal.valid = false;
-			memset(g_water_cal.pts, 0, sizeof(g_water_cal.pts));
-			s_cal_step_start_ms = current_time_ms;
-			s_cal_rpm_sum = 0;
-			s_cal_pwr_sum = 0;
-			s_cal_samples = 0;
-			printk("[Thread 1] Water Calibration Started (Start PWM %u%% down to %u%% in %d%% steps)\n",
-			       g_closed_loop_cfg.start_pwm_pct, AIR_CAL_MIN_PCT, AIR_CAL_STEP_PCT);
+			printk("[Thread 1] Air Calibration Started (10..100%% in %d%% steps, wait=%d ms, avg=%d ms)\n",
+			       AIR_CAL_STEP_PCT, CONFIG_APP_CAL_WARMUP_MS, CONFIG_APP_CAL_SETTLE_MS);
 		}
-
-		if (g_air_cal_active || g_water_cal_active) {
-			uint32_t cal_start = (g_closed_loop_cfg.start_pwm_pct / AIR_CAL_STEP_PCT) * AIR_CAL_STEP_PCT;
-			if (cal_start > 100U) cal_start = 100U;
-			if (cal_start < AIR_CAL_MIN_PCT) cal_start = AIR_CAL_MIN_PCT;
-			uint32_t total_cal_steps = ((cal_start - AIR_CAL_MIN_PCT) / AIR_CAL_STEP_PCT) + 1U;
-
-			uint32_t cal_pwm = (cal_start >= g_cal_step_idx * AIR_CAL_STEP_PCT)
-				? (cal_start - g_cal_step_idx * AIR_CAL_STEP_PCT) : AIR_CAL_MIN_PCT;
-			if (cal_pwm < AIR_CAL_MIN_PCT) cal_pwm = AIR_CAL_MIN_PCT;
-			uint32_t point_idx = (cal_pwm - AIR_CAL_MIN_PCT) / AIR_CAL_STEP_PCT;
-
+		if (g_air_cal_active) {
+			/* Down-First Bidirectional sweep:
+			 * Steps  0..18: 100% down to 10% (Ramp DOWN baseline)
+			 * Steps 19..36:  15% up to 100%   (Ramp UP baseline; 10% is shared as the bottom anchor)
+			 */
+			bool is_ramp_down = (g_air_cal_step_idx < AIR_CAL_POINTS);
+			uint32_t point_idx = is_ramp_down
+				? ((AIR_CAL_POINTS - 1) - g_air_cal_step_idx)   /* 18 down to 0 */
+				: (1 + (g_air_cal_step_idx - AIR_CAL_POINTS));    /* 1 up to 18 */
+			uint32_t cal_pwm = AIR_CAL_MIN_PCT + point_idx * AIR_CAL_STEP_PCT;
 			target_pwm = cal_pwm;
 			stage = PROFILE_STAGE_IDLE;
 			int64_t cal_dt = current_time_ms - s_cal_step_start_ms;
@@ -602,149 +530,122 @@ static void motor_speed_thread_fn(void *p1, void *p2, void *p3)
 			if (cal_dt >= ((int64_t)CONFIG_APP_CAL_WARMUP_MS + (int64_t)CONFIG_APP_CAL_SETTLE_MS)) {
 				uint32_t avg_rpm = (s_cal_samples > 0U) ? (uint32_t)(s_cal_rpm_sum / s_cal_samples) : ema_rpm;
 				uint32_t avg_pwr = (s_cal_samples > 0U) ? (uint32_t)(s_cal_pwr_sum / s_cal_samples) : 0U;
-
-				cal_data_t *target_cal = s_cal_is_water ? &g_water_cal : &g_air_cal;
-				target_cal->pts[point_idx].pwm_pct = (uint8_t)cal_pwm;
-				target_cal->pts[point_idx].rpm = (uint16_t)avg_rpm;
-				target_cal->pts[point_idx].power = avg_pwr;
-				g_cal_rev++;
-
-				printk("[Thread 1] %s Cal [%u/%u] PWM=%u%% AvgRPM=%u AvgPower=%umW (%u samples)\n",
-				       s_cal_is_water ? "Water" : "Air",
-				       g_cal_step_idx + 1, total_cal_steps,
+				g_air_cal.pts[point_idx].pwm_pct = (uint8_t)cal_pwm;
+				if (is_ramp_down) {
+					g_air_cal.pts[point_idx].rpm_down = (uint16_t)avg_rpm;
+					g_air_cal.pts[point_idx].power_down = avg_pwr;
+					if (point_idx == 0) {
+						/* 10% bottom point is shared as up anchor */
+						g_air_cal.pts[0].rpm_up = (uint16_t)avg_rpm;
+						g_air_cal.pts[0].power_up = avg_pwr;
+					}
+				} else {
+					g_air_cal.pts[point_idx].rpm_up = (uint16_t)avg_rpm;
+					g_air_cal.pts[point_idx].power_up = avg_pwr;
+				}
+				printk("[Thread 1] Air Cal [%u/%d] (%s) PWM=%u%% AvgRPM=%u AvgPower=%umW (%u samples)\n",
+				       g_air_cal_step_idx + 1, AIR_CAL_TOTAL_STEPS, is_ramp_down ? "DOWN" : "UP",
 				       cal_pwm, avg_rpm, avg_pwr, s_cal_samples);
-
-				g_cal_step_idx++;
+				g_air_cal_step_idx++;
 				s_cal_step_start_ms = current_time_ms;
 				s_cal_rpm_sum = 0;
 				s_cal_pwr_sum = 0;
 				s_cal_samples = 0;
-
-				if (g_cal_step_idx >= total_cal_steps) {
-					/* Extrapolate/fill remaining points above cal_start up to 100% if cal_start < 100 */
-					uint32_t start_idx = (cal_start - AIR_CAL_MIN_PCT) / AIR_CAL_STEP_PCT;
-					for (uint32_t i = start_idx + 1; i < AIR_CAL_POINTS; i++) {
-						target_cal->pts[i].pwm_pct = AIR_CAL_MIN_PCT + i * AIR_CAL_STEP_PCT;
-						target_cal->pts[i].rpm = target_cal->pts[start_idx].rpm;
-						target_cal->pts[i].power = target_cal->pts[start_idx].power;
-					}
-					target_cal->valid = true;
-					air_cal_compute_max_rpm(target_cal);
-					g_cal_rev++;
-					if (s_cal_is_water) {
-						cal_save_sd("/SD:/water_cal.csv", target_cal);
-						g_water_cal_active = false;
-					} else {
-						cal_save_sd("/SD:/air_cal.csv", target_cal);
-						g_air_cal_active = false;
-					}
+				if (g_air_cal_step_idx >= AIR_CAL_TOTAL_STEPS) {
+					g_air_cal.valid = true;
+					air_cal_compute_max_rpm();
+					air_cal_save_sd();
+					g_air_cal_active = false;
 					target_pwm = 0;
 				}
 			}
 		}
 
-		/* Closed-Loop Control during RUN (reduce-only) */
+		/* Closed-Loop Control during PROFILE_STAGE_HIGH */
 		static bool s_cl_active = false;
 		static uint8_t s_cl_state = PROFILE_STAGE_HIGH;
 		static uint32_t s_cl_pwm = 0;
 		static int64_t s_cl_settle_until_ms = 0;
-		static int64_t s_cl_last_check_ms = 0;
+		static int64_t s_cl_last_up_ms = 0;
+		static int64_t s_cl_last_dn_ms = 0;
 		static uint16_t s_cl_last_elapsed = 0;
-		bool cal_busy = g_air_cal_active || g_water_cal_active;
-
-		if (!cal_busy && stage == PROFILE_STAGE_HIGH && g_air_cal.valid) {
-			uint16_t cutoff = g_closed_loop_cfg.cutoff_sec;
-			uint16_t stage_tot = g_closed_loop_cfg.stage_total_sec;
-			if (stage_tot == 0) stage_tot = 90;
-
-			/* Check cycle boundary reset */
-			bool cycle_reset = false;
-			if (prof_elapsed < s_cl_last_elapsed) {
-				cycle_reset = true;
-			}
-
+		if (!g_air_cal_active && stage == PROFILE_STAGE_HIGH && g_closed_loop_cfg.enabled && g_air_cal.valid) {
 			if (!s_cl_active) {
 				s_cl_active = true;
 				s_cl_pwm = g_closed_loop_cfg.start_pwm_pct;
+				if (s_cl_pwm < pL) s_cl_pwm = pL;
+				if (s_cl_pwm > pH) s_cl_pwm = pH;
 				s_cl_settle_until_ms = current_time_ms + (int64_t)CONFIG_APP_OP_SETTLE_MS;
-				s_cl_last_check_ms = s_cl_settle_until_ms;
+				s_cl_last_up_ms = s_cl_settle_until_ms;
+				s_cl_last_dn_ms = s_cl_settle_until_ms;
 				s_cl_state = PROFILE_STAGE_LOW; /* Settle */
-				printk("[Thread 1] Closed-Loop cycle started at %u%% (settle %d ms)\n",
+				printk("[Thread 1] Closed-Loop HIGH started at %u%% (settle %d ms)\n",
 				       s_cl_pwm, CONFIG_APP_OP_SETTLE_MS);
-			} else if (cycle_reset) {
-				/* Cycle wrapped at stage_total_sec: always reset PWM to Start PWM % */
-				s_cl_pwm = g_closed_loop_cfg.start_pwm_pct;
-				s_cl_settle_until_ms = current_time_ms + (int64_t)CONFIG_APP_OP_SETTLE_MS;
-				s_cl_last_check_ms = s_cl_settle_until_ms;
-				s_cl_state = PROFILE_STAGE_LOW; /* Settle */
-				printk("[Thread 1] Closed-Loop new cycle -> Start PWM %u%%\n", s_cl_pwm);
-			}
-
-			/* Cutoff check: cutoff_sec counts after dead_detect_sec */
-			uint16_t cutoff_at = (uint16_t)g_closed_loop_cfg.dead_detect_sec + cutoff;
-			if (cutoff_at < stage_tot && prof_elapsed >= cutoff_at) {
-				s_cl_pwm = 0U;
-				s_cl_state = PROFILE_STAGE_DROP;
-			} else if (s_cl_pwm > 0U) {
-				bool in_dead_time = (prof_elapsed < (uint16_t)g_closed_loop_cfg.dead_detect_sec);
-				bool in_settle = (current_time_ms < s_cl_settle_until_ms) || in_dead_time;
-				if (!in_settle) {
+			} else if (s_cl_pwm == 0U) {
+				/* Clipped to 0%: stay off until the next stage-progress cycle starts */
+				if (prof_elapsed < s_cl_last_elapsed) {
+					s_cl_pwm = g_closed_loop_cfg.start_pwm_pct;
+					if (s_cl_pwm < pL) s_cl_pwm = pL;
+					if (s_cl_pwm > pH) s_cl_pwm = pH;
+					s_cl_settle_until_ms = current_time_ms + (int64_t)CONFIG_APP_OP_SETTLE_MS;
+					s_cl_last_up_ms = s_cl_settle_until_ms;
+					s_cl_last_dn_ms = s_cl_settle_until_ms;
+					s_cl_state = PROFILE_STAGE_LOW; /* Settle */
+					printk("[Thread 1] Closed-Loop new cycle after 0%% clip -> restarting at %u%%\n", s_cl_pwm);
+				}
+			} else {
+				bool in_settle = (current_time_ms < s_cl_settle_until_ms);
+				if (s_cl_pwm > 0U && !in_settle) {
 					uint32_t base_rpm = 0, base_pwr_mw = 0;
-					if (air_cal_lookup(s_cl_pwm, &base_rpm, &base_pwr_mw) && base_pwr_mw > 0U) {
+					/* Curve selection: use UP curve when Increasing, DOWN curve when Holding or Decreasing */
+					bool cl_dir_up = (s_cl_state == PROFILE_STAGE_UP);
+					if (air_cal_lookup(s_cl_pwm, cl_dir_up, &base_rpm, &base_pwr_mw) && base_pwr_mw > 0U) {
 						uint32_t live_pwr_mw = (g_disp_bus_mv * (uint32_t)(g_disp_current_ma > 0 ? g_disp_current_ma : 0)) / 1000U;
+						int32_t pwr_diff_pct = ((int32_t)live_pwr_mw - (int32_t)base_pwr_mw) * 100 / (int32_t)base_pwr_mw;
+						int32_t rpm_diff_pct = (base_rpm > 0U) ? (((int32_t)ema_rpm - (int32_t)base_rpm) * 100 / (int32_t)base_rpm) : 0;
+						/* Water = RPM below air baseline AND power above it. Power alone is ambiguous. */
+						bool rpm_dropped = (rpm_diff_pct <= -(int32_t)g_closed_loop_cfg.rpm_drop_pct);
+						/* Threshold slope: user inputs up_thresh_pct & dn_thresh_pct calibrated for 100% PWM.
+						 * Scale proportionally down towards 0% at lower PWM (e.g. 50% PWM = 50% of threshold)
+						 * with a minimum floor of 1% to prevent thresholds collapsing to 0. */
+						int32_t eff_up_th = ((int32_t)g_closed_loop_cfg.up_thresh_pct * (int32_t)s_cl_pwm + 50) / 100;
+						int32_t eff_dn_th = ((int32_t)g_closed_loop_cfg.dn_thresh_pct * (int32_t)s_cl_pwm + 50) / 100;
+						if (g_closed_loop_cfg.up_thresh_pct > 0 && eff_up_th < 1) eff_up_th = 1;
+						if (g_closed_loop_cfg.dn_thresh_pct > 0 && eff_dn_th < 1) eff_dn_th = 1;
+						if (eff_dn_th >= eff_up_th) eff_dn_th = eff_up_th - 1;
+
 						uint32_t max_ref = (g_air_cal.valid && g_air_cal.max_rpm_103_ceil > 0U) ? g_air_cal.max_rpm_103_ceil : CONFIG_APP_MAX_FG_RPM;
+						uint32_t t_max_rpm = (max_ref * (uint32_t)g_closed_loop_cfg.target_max_pct) / 100U;
 						uint32_t l_clip_rpm = (max_ref * (uint32_t)g_closed_loop_cfg.lower_clip_pct) / 100U;
-
-						bool should_reduce = false;
-						uint32_t step = g_closed_loop_cfg.gain_down_pct;
-
-						uint32_t water_rpm = 0, water_pwr_mw = 0;
-						if (g_water_cal.valid && water_cal_lookup(s_cl_pwm, &water_rpm, &water_pwr_mw) && water_pwr_mw >= base_pwr_mw) {
-							/* Water Calibration exists:
-							 * Thresh line = base_pwr_mw + down_thresh% * (water_pwr_mw - base_pwr_mw)
-							 * Reduce if power < Thresh line
-							 */
-							int64_t delta_pwr = (int64_t)water_pwr_mw - (int64_t)base_pwr_mw;
-							int64_t pwr_thresh = (int64_t)base_pwr_mw + (delta_pwr * (int64_t)g_closed_loop_cfg.dn_thresh_pct) / 100;
-							if ((int64_t)live_pwr_mw < pwr_thresh) {
-								should_reduce = true;
-								int64_t diff = pwr_thresh - (int64_t)live_pwr_mw;
-								if (delta_pwr > 0) {
-									step += (uint32_t)((diff * 10) / delta_pwr);
-								}
+						if (pwr_diff_pct >= eff_up_th && rpm_dropped && ema_rpm < t_max_rpm) {
+							s_cl_state = PROFILE_STAGE_UP;
+							if ((current_time_ms - s_cl_last_up_ms) >= ((int64_t)g_closed_loop_cfg.check_up_sec * 1000LL)) {
+								uint32_t step = g_closed_loop_cfg.gain_up_pct + (uint32_t)((pwr_diff_pct - eff_up_th) / 10);
+								if (step < 1U) step = 1U;
+								s_cl_pwm += step;
+								if (s_cl_pwm > pH) s_cl_pwm = pH;
+								s_cl_settle_until_ms = current_time_ms + (int64_t)CONFIG_APP_OP_SETTLE_MS;
+								s_cl_last_up_ms = s_cl_settle_until_ms;
+								s_cl_last_dn_ms = s_cl_settle_until_ms;
 							}
-						} else {
-							/* Air-only fallback */
-							int32_t pwr_diff_pct = ((int32_t)live_pwr_mw - (int32_t)base_pwr_mw) * 100 / (int32_t)base_pwr_mw;
-							int32_t eff_dn_th = ((int32_t)g_closed_loop_cfg.dn_thresh_pct * (int32_t)s_cl_pwm + 50) / 100;
-							if (g_closed_loop_cfg.dn_thresh_pct > 0 && eff_dn_th < 1) eff_dn_th = 1;
-
-							if (pwr_diff_pct <= eff_dn_th) {
-								should_reduce = true;
-								step += (uint32_t)((eff_dn_th - pwr_diff_pct) / 10);
-							}
-						}
-
-						if (should_reduce) {
-							/* Reduce speed */
+						} else if (pwr_diff_pct <= eff_dn_th) {
 							s_cl_state = PROFILE_STAGE_DROP;
-							uint32_t check_interval_ms = (uint32_t)g_closed_loop_cfg.check_sec * 1000U;
-							if (check_interval_ms == 0) check_interval_ms = 1000;
-							if ((current_time_ms - s_cl_last_check_ms) >= (int64_t)check_interval_ms) {
+							if ((current_time_ms - s_cl_last_dn_ms) >= ((int64_t)g_closed_loop_cfg.check_down_sec * 1000LL)) {
+								uint32_t step = g_closed_loop_cfg.gain_down_pct + (uint32_t)((eff_dn_th - pwr_diff_pct) / 10);
 								if (step < 1U) step = 1U;
 								s_cl_pwm = (s_cl_pwm > step) ? (s_cl_pwm - step) : 0U;
-								if (ema_rpm <= l_clip_rpm || s_cl_pwm < AIR_CAL_MIN_PCT) {
+								if (ema_rpm <= l_clip_rpm || s_cl_pwm < 5U) {
 									s_cl_pwm = 0U;
 								}
 								s_cl_settle_until_ms = current_time_ms + (int64_t)CONFIG_APP_OP_SETTLE_MS;
-								s_cl_last_check_ms = s_cl_settle_until_ms;
+								s_cl_last_up_ms = s_cl_settle_until_ms;
+								s_cl_last_dn_ms = s_cl_settle_until_ms;
 							}
 						} else {
-							/* Power usage above dn_thresh -> hold current PWM */
 							s_cl_state = PROFILE_STAGE_HIGH;
 						}
 					}
-				} else {
+				} else if (s_cl_pwm > 0U && in_settle) {
 					s_cl_state = PROFILE_STAGE_LOW; /* Settle */
 				}
 			}
@@ -755,11 +656,12 @@ static void motor_speed_thread_fn(void *p1, void *p2, void *p3)
 		}
 		s_cl_last_elapsed = prof_elapsed;
 
-		/* Publish the exact live-vs-baseline values for telemetry & chart */
+		/* Publish the exact live-vs-baseline values the controller compares */
 		{
 			uint32_t d_brpm = 0, d_bpwr = 0;
 			uint32_t d_pwm = target_pwm;
-			if (!cal_busy && d_pwm > 0U && air_cal_lookup(d_pwm, &d_brpm, &d_bpwr) && d_bpwr > 0U && d_brpm > 0U) {
+			bool pub_dir_up = (stage == PROFILE_STAGE_UP);
+			if (!g_air_cal_active && d_pwm > 0U && air_cal_lookup(d_pwm, pub_dir_up, &d_brpm, &d_bpwr) && d_bpwr > 0U && d_brpm > 0U) {
 				uint32_t d_lpwr = (g_disp_bus_mv * (uint32_t)(g_disp_current_ma > 0 ? g_disp_current_ma : 0)) / 1000U;
 				g_cl_live_pwr_mw = d_lpwr;
 				g_cl_base_pwr_mw = d_bpwr;
@@ -775,12 +677,12 @@ static void motor_speed_thread_fn(void *p1, void *p2, void *p3)
 
 		static uint8_t s_prev_stage = 0xFF;
 		if (stage != s_prev_stage) {
-			const char *st_dbg_names[] = { "IDLE", "SETTLE", "RAMP", "HOLDING", "DECREASING" };
+			const char *st_dbg_names[] = { "IDLE", "SETTLE", "INCREASING", "HOLDING", "DECREASING" };
 			const char *prev_name = (s_prev_stage <= 4) ? st_dbg_names[s_prev_stage] : "INIT";
 			const char *cur_name = (stage <= 4) ? st_dbg_names[stage] : "UNKNOWN";
-			printk("[Thread 1] PWM Stage: %s -> %s (elapsed=%u/%us, target=%u%%, sod=%u)\n",
+			printk("[Thread 1] PWM Stage: %s -> %s (elapsed=%u/%us, target=%u%%, synced=%d, sod=%u)\n",
 			       prev_name, cur_name, prof_elapsed, (uint16_t)total,
-			       target_pwm, cur_sec_of_day);
+			       target_pwm, synced ? 1 : 0, cur_sec_of_day);
 			s_prev_stage = stage;
 		}
 
@@ -893,7 +795,11 @@ static void motor_speed_thread_fn(void *p1, void *p2, void *p3)
 			s_zero_pwm_since_ms = 0;
 		}
 
+		uint8_t s_throt_state = THROTTLE_STATE_NORMAL;
+		uint32_t drop_pct = 0;
 		duty_cycle_pct = effective_pwm;
+		uint16_t base_rpm_snap = 0U;
+		int16_t base_ma_snap = 0;
 		g_active_pwm_pct = duty_cycle_pct;
 		g_prof_stage = stage;
 		g_prof_elapsed_sec = prof_elapsed;
@@ -926,10 +832,10 @@ static void motor_speed_thread_fn(void *p1, void *p2, void *p3)
 			uint32_t oen_sel = GPIO.func_out_sel_cfg[0].oen_sel;
 			uint32_t lp_mux = LP_AON.gpio_mux.gpio_mux_sel;
 			uint32_t io_mux_g0 = REG_READ(IO_MUX_GPIO0_REG);
-			printk("[Thread 1] PWM Debug: seq=%u stage=%u (%u/%us) target=%u%% applied=%u%% rx=%u [LEDC duty=%u sig=%u idle=%u] [GPIO0: out_sel=%u oen=%u lp_mux=0x%x io_mux=0x%x]\n",
+			printk("[Thread 1] PWM Debug: seq=%u stage=%u (%u/%us) target=%u%% applied=%u%% throt=%u(-%u%%) base=%uRPM/%dmA rx=%u [LEDC duty=%u sig=%u idle=%u] [GPIO0: out_sel=%u oen=%u lp_mux=0x%x io_mux=0x%x]\n",
 			       sample_seq, stage, prof_elapsed, (uint16_t)total,
-			       duty_cycle_pct, s_applied_pwm_pct,
-			       ctrl_rx_cnt, hw_duty, sig_en, idle_lv,
+			       duty_cycle_pct, s_applied_pwm_pct, s_throt_state, drop_pct,
+			       base_rpm_snap, base_ma_snap, ctrl_rx_cnt, hw_duty, sig_en, idle_lv,
 			       out_sel, oen_sel, lp_mux, io_mux_g0);
 		}
 
@@ -947,6 +853,10 @@ static void motor_speed_thread_fn(void *p1, void *p2, void *p3)
 			.stage = stage,
 			.elapsed_sec = prof_elapsed,
 			.total_sec = (uint16_t)total,
+			.throttle_active = s_throt_state,
+			.throttle_drop_pct = (uint8_t)drop_pct,
+			.throttle_base_rpm = base_rpm_snap,
+			.throttle_base_ma = base_ma_snap,
 			.uptime_ms = current_time_ms,
 			.sample_id = ++sample_seq,
 		};
@@ -978,7 +888,7 @@ static void sensor_aggregator_thread_fn(void *p1, void *p2, void *p3)
 
 		int32_t bus_mv = 12000;
 		int32_t current_ma = 0;
-		int32_t temp_mc = 0;
+		int32_t temp_mc = 38500;
 
 		if (ina219_dev && device_is_ready(ina219_dev)) {
 			struct sensor_value v_bus, v_curr;
@@ -992,7 +902,7 @@ static void sensor_aggregator_thread_fn(void *p1, void *p2, void *p3)
 			/* Simulation proportional to speed */
 			current_ma = (int32_t)((speed.rpm * (APP_MAX_CURRENT_MA * 8 / 10)) / CONFIG_APP_MAX_FG_RPM);
 			bus_mv = 12050 - (speed.rpm / 200);
-			temp_mc = 0;
+			temp_mc = 38500 + (speed.rpm * 2);
 		}
 
 		/* Dynamic EMA smoothing for current (mA) scaled to CONFIG_APP_SAMPLE_RATE_HZ */
@@ -1024,6 +934,10 @@ static void sensor_aggregator_thread_fn(void *p1, void *p2, void *p3)
 			.profile_stage = speed.stage,
 			.profile_elapsed_sec = speed.elapsed_sec,
 			.profile_total_sec = speed.total_sec,
+			.throttle_active = speed.throttle_active,
+			.throttle_drop_pct = speed.throttle_drop_pct,
+			.throttle_base_rpm = speed.throttle_base_rpm,
+			.throttle_base_ma = speed.throttle_base_ma,
 		};
 		get_formatted_time(full.iso_time, sizeof(full.iso_time),
 		                   full.date_str, sizeof(full.date_str));
@@ -1492,14 +1406,33 @@ static void display_thread_fn(void *p1, void *p2, void *p3)
 		}
 
 		/* Compute remaining seconds in active stage */
-		uint32_t total = (uint32_t)g_closed_loop_cfg.stage_total_sec;
-		if (total == 0) total = 90;
+		k_spinlock_key_t pkey = k_spin_lock(&profile_spinlock);
+		pwm_profile_ctrl_t cfg = g_prof_cfg;
+		k_spin_unlock(&profile_spinlock, pkey);
+
+		uint32_t t1 = cfg.t_low_sec;
+		uint32_t t2 = cfg.t_up_sec;
+		uint32_t t3 = cfg.t_high_sec;
+		uint32_t t4 = cfg.t_drop_sec;
+		uint32_t total = t1 + t2 + t3 + t4;
 
 		uint8_t stage = g_prof_stage;
 		uint32_t rem_sec = 0;
 		if (stage != PROFILE_STAGE_IDLE && total > 0) {
 			uint32_t elapsed_sec = cur_sec_of_day % total;
-			rem_sec = (total > elapsed_sec) ? (total - elapsed_sec) : 0;
+			if (elapsed_sec < t1) {
+				stage = PROFILE_STAGE_LOW;
+				rem_sec = t1 - elapsed_sec;
+			} else if (elapsed_sec < t1 + t2) {
+				stage = PROFILE_STAGE_UP;
+				rem_sec = (t1 + t2) - elapsed_sec;
+			} else if (elapsed_sec < t1 + t2 + t3) {
+				stage = PROFILE_STAGE_HIGH;
+				rem_sec = (t1 + t2 + t3) - elapsed_sec;
+			} else {
+				stage = PROFILE_STAGE_DROP;
+				rem_sec = total - elapsed_sec;
+			}
 		}
 
 		render_time_panel(TIME_PANEL_X, TIME_PANEL_Y,
@@ -1517,21 +1450,22 @@ static void display_thread_fn(void *p1, void *p2, void *p3)
 /* ========================================================================= */
 /* Thread 4: FAT32 SD Card CSV Logger (Priority 7)                           */
 /* ========================================================================= */
-static void air_cal_compute_max_rpm(cal_data_t *cal)
+static void air_cal_compute_max_rpm(void)
 {
 	uint32_t max_r = 0;
 	for (int i = 0; i < AIR_CAL_POINTS; i++) {
-		if (cal->pts[i].rpm > max_r) max_r = cal->pts[i].rpm;
+		if (g_air_cal.pts[i].rpm_up > max_r) max_r = g_air_cal.pts[i].rpm_up;
+		if (g_air_cal.pts[i].rpm_down > max_r) max_r = g_air_cal.pts[i].rpm_down;
 	}
 	if (max_r > 0) {
 		uint32_t r103 = (max_r * 103U + 99U) / 100U;
-		cal->max_rpm_103_ceil = ((r103 + 99U) / 100U) * 100U;
+		g_air_cal.max_rpm_103_ceil = ((r103 + 99U) / 100U) * 100U;
 	} else {
-		cal->max_rpm_103_ceil = CONFIG_APP_MAX_FG_RPM;
+		g_air_cal.max_rpm_103_ceil = CONFIG_APP_MAX_FG_RPM;
 	}
 }
 
-static bool cal_save_sd(const char *path, const cal_data_t *cal)
+static bool air_cal_save_sd(void)
 {
 	k_mutex_lock(&sdcard_fs_mutex, K_FOREVER);
 	if (!sdcard_mounted) {
@@ -1540,31 +1474,31 @@ static bool cal_save_sd(const char *path, const cal_data_t *cal)
 	}
 	struct fs_file_t f;
 	fs_file_t_init(&f);
-	fs_unlink(path);
-	int res = fs_open(&f, path, FS_O_CREATE | FS_O_WRITE);
+	fs_unlink("/SD:/air_cal.csv");
+	int res = fs_open(&f, "/SD:/air_cal.csv", FS_O_CREATE | FS_O_WRITE);
 	if (res != 0) {
-		printk("[SD] Failed to open %s for write (%d)\n", path, res);
+		printk("[SD] Failed to open /SD:/air_cal.csv for write (%d)\n", res);
 		k_mutex_unlock(&sdcard_fs_mutex);
 		return false;
 	}
 	char line[96];
-	int len = snprintf(line, sizeof(line), "pwm_pct,rpm,power\n");
+	int len = snprintf(line, sizeof(line), "pwm_pct,rpm_up,pwr_up,rpm_down,pwr_down\n");
 	fs_write(&f, line, len);
 	for (int i = 0; i < AIR_CAL_POINTS; i++) {
-		len = snprintf(line, sizeof(line), "%u,%u,%u\n",
-			       cal->pts[i].pwm_pct,
-			       cal->pts[i].rpm,
-			       cal->pts[i].power);
+		len = snprintf(line, sizeof(line), "%u,%u,%u,%u,%u\n",
+			       g_air_cal.pts[i].pwm_pct,
+			       g_air_cal.pts[i].rpm_up, g_air_cal.pts[i].power_up,
+			       g_air_cal.pts[i].rpm_down, g_air_cal.pts[i].power_down);
 		fs_write(&f, line, len);
 	}
 	fs_close(&f);
 	k_mutex_unlock(&sdcard_fs_mutex);
-	printk("[SD] Saved calibration to %s (%d points, max_103=%u RPM)\n",
-	       path, AIR_CAL_POINTS, cal->max_rpm_103_ceil);
+	printk("[SD] Saved bidirectional air calibration (%d points, max_103=%u RPM)\n",
+	       AIR_CAL_POINTS, g_air_cal.max_rpm_103_ceil);
 	return true;
 }
 
-static void cal_load_sd(const char *path, cal_data_t *cal)
+static void air_cal_load_sd(void)
 {
 	k_mutex_lock(&sdcard_fs_mutex, K_FOREVER);
 	if (!sdcard_mounted) {
@@ -1573,7 +1507,7 @@ static void cal_load_sd(const char *path, cal_data_t *cal)
 	}
 	struct fs_file_t f;
 	fs_file_t_init(&f);
-	if (fs_open(&f, path, FS_O_READ) != 0) {
+	if (fs_open(&f, "/SD:/air_cal.csv", FS_O_READ) != 0) {
 		k_mutex_unlock(&sdcard_fs_mutex);
 		return;
 	}
@@ -1594,9 +1528,11 @@ static void cal_load_sd(const char *path, cal_data_t *cal)
 			unsigned int pwm = 0, rup = 0, pup = 0, rdn = 0, pdn = 0;
 			int parsed = sscanf(p, "%u,%u,%u,%u,%u", &pwm, &rup, &pup, &rdn, &pdn);
 			if (parsed >= 3) {
-				cal->pts[idx].pwm_pct = (uint8_t)pwm;
-				cal->pts[idx].rpm = (parsed >= 5) ? (uint16_t)rdn : (uint16_t)rup;
-				cal->pts[idx].power = (parsed >= 5) ? (uint32_t)pdn : (uint32_t)pup;
+				g_air_cal.pts[idx].pwm_pct = (uint8_t)pwm;
+				g_air_cal.pts[idx].rpm_up = (uint16_t)rup;
+				g_air_cal.pts[idx].power_up = (uint32_t)pup;
+				g_air_cal.pts[idx].rpm_down = (parsed >= 5) ? (uint16_t)rdn : (uint16_t)rup;
+				g_air_cal.pts[idx].power_down = (parsed >= 5) ? (uint32_t)pdn : (uint32_t)pup;
 				idx++;
 			}
 		}
@@ -1604,10 +1540,10 @@ static void cal_load_sd(const char *path, cal_data_t *cal)
 		p = nl + 1;
 	}
 	if (idx == AIR_CAL_POINTS) {
-		cal->valid = true;
-		air_cal_compute_max_rpm(cal);
-		printk("[SD] Loaded calibration from %s (max_103=%u RPM)\n",
-		       path, cal->max_rpm_103_ceil);
+		g_air_cal.valid = true;
+		air_cal_compute_max_rpm();
+		printk("[SD] Loaded air calibration from /SD:/air_cal.csv (max_103=%u RPM)\n",
+		       g_air_cal.max_rpm_103_ceil);
 	}
 }
 
@@ -1639,20 +1575,20 @@ static int sd_format_and_remount(void)
 	return res;
 }
 
-static bool cal_lookup(const cal_data_t *cal, uint32_t pwm_pct, uint32_t *out_rpm, uint32_t *out_pwr_mw)
+static bool air_cal_lookup(uint32_t pwm_pct, bool ramp_up, uint32_t *out_rpm, uint32_t *out_pwr_mw)
 {
-	if (!cal || !cal->valid) {
+	if (!g_air_cal.valid) {
 		return false;
 	}
 	if (pwm_pct < AIR_CAL_MIN_PCT) pwm_pct = AIR_CAL_MIN_PCT;
 	if (pwm_pct > 100U) pwm_pct = 100U;
 	uint32_t idx = (pwm_pct - AIR_CAL_MIN_PCT) / AIR_CAL_STEP_PCT;
 	uint32_t rem = (pwm_pct - AIR_CAL_MIN_PCT) % AIR_CAL_STEP_PCT;
-	uint32_t rpm = cal->pts[idx].rpm;
-	uint32_t pwr = cal->pts[idx].power;
+	uint32_t rpm = ramp_up ? g_air_cal.pts[idx].rpm_up : g_air_cal.pts[idx].rpm_down;
+	uint32_t pwr = ramp_up ? g_air_cal.pts[idx].power_up : g_air_cal.pts[idx].power_down;
 	if (rem > 0U && idx + 1U < AIR_CAL_POINTS) {
-		uint32_t r1 = cal->pts[idx + 1U].rpm;
-		uint32_t p1 = cal->pts[idx + 1U].power;
+		uint32_t r1 = ramp_up ? g_air_cal.pts[idx + 1U].rpm_up : g_air_cal.pts[idx + 1U].rpm_down;
+		uint32_t p1 = ramp_up ? g_air_cal.pts[idx + 1U].power_up : g_air_cal.pts[idx + 1U].power_down;
 		rpm = rpm + ((int32_t)(r1 - rpm) * (int32_t)rem) / (int32_t)AIR_CAL_STEP_PCT;
 		pwr = pwr + ((int32_t)(p1 - pwr) * (int32_t)rem) / (int32_t)AIR_CAL_STEP_PCT;
 	}
@@ -1661,16 +1597,6 @@ static bool cal_lookup(const cal_data_t *cal, uint32_t pwm_pct, uint32_t *out_rp
 	*out_rpm = (sr > 0) ? (uint32_t)sr : 0U;
 	*out_pwr_mw = (sp > 0) ? (uint32_t)sp : 0U;
 	return true;
-}
-
-static bool air_cal_lookup(uint32_t pwm_pct, uint32_t *out_rpm, uint32_t *out_pwr_mw)
-{
-	return cal_lookup(&g_air_cal, pwm_pct, out_rpm, out_pwr_mw);
-}
-
-static bool water_cal_lookup(uint32_t pwm_pct, uint32_t *out_rpm, uint32_t *out_pwr_mw)
-{
-	return cal_lookup(&g_water_cal, pwm_pct, out_rpm, out_pwr_mw);
 }
 
 static void init_sdcard_fat32(void)
@@ -1690,8 +1616,7 @@ static void init_sdcard_fat32(void)
 	}
 	k_mutex_unlock(&sdcard_fs_mutex);
 	if (sdcard_mounted) {
-		cal_load_sd("/SD:/air_cal.csv", &g_air_cal);
-		cal_load_sd("/SD:/water_cal.csv", &g_water_cal);
+		air_cal_load_sd();
 	}
 }
 
@@ -1889,6 +1814,7 @@ static const char INDEX_HTML[] =
 "<span id=\"badge-sse\" class=\"badge\">SSE: Connecting...</span>"
 "<span id=\"badge-ntp\" class=\"badge\">NTP: Syncing...</span>"
 "<span id=\"badge-sd\" class=\"badge ok\">SD: Logging</span>"
+"<span id=\"badge-throt\" class=\"badge\">Dry-Run: Off</span>"
 "</div>"
 "<div style=\"display:flex;align-items:center;gap:10px;flex-wrap:wrap;background:#1e1e1e;padding:8px 12px;border-radius:6px;border:1px solid #333;margin-bottom:14px\">"
 "<span style=\"font-size:0.75rem;font-weight:600;color:#aaa\">&#x1F4BE; CSV Log:</span>"
@@ -1900,7 +1826,8 @@ static const char INDEX_HTML[] =
 "<select id=\"clean-select\" style=\"background:#2a2a2a;color:#fff;border:1px solid #555;border-radius:4px;padding:3px 8px;font-size:0.75rem\"><option value=\"\">Select log...</option></select>"
 "<button type=\"button\" onclick=\"deleteSelectedCsv()\" style=\"padding:3px 10px;background:#d32f2f;color:#fff;border:none;border-radius:4px;font-size:0.75rem;font-weight:600;cursor:pointer\">&#x2716; Delete</button>"
 "<span style=\"border-left:1px solid #444;height:18px;margin:0 4px\"></span>"
-"<button type=\"button\" id=\"btn-toggle-run\" onclick=\"toggleProfile()\" style=\"padding:3px 14px;background:#2e7d32;color:#fff;border:none;border-radius:4px;font-size:0.75rem;font-weight:600;cursor:pointer\">&#x25B6; Start</button>"
+"<button type=\"button\" id=\"top-btn-run\" onclick=\"startProfile()\" style=\"padding:3px 12px;background:#2e7d32;color:#fff;border:none;border-radius:4px;font-size:0.75rem;font-weight:600;cursor:pointer\">&#x25B6; Run</button>"
+"<button type=\"button\" id=\"top-btn-stop\" onclick=\"stopProfile()\" style=\"padding:3px 12px;background:#c62828;color:#fff;border:none;border-radius:4px;font-size:0.75rem;font-weight:600;cursor:pointer\">&#x23F9; Stop (0%)</button>"
 "<span style=\"border-left:1px solid #444;height:18px;margin:0 4px\"></span>"
 "<button type=\"button\" onclick=\"confirmReboot()\" style=\"padding:3px 10px;background:#e65100;color:#fff;border:none;border-radius:4px;font-size:0.75rem;font-weight:600;cursor:pointer\">&#x1F504; Reboot</button>"
 "</div>"
@@ -1908,7 +1835,8 @@ static const char INDEX_HTML[] =
 "<div class=\"card\"><div class=\"label\">Motor Speed</div><div class=\"val\"><span id=\"v-rpm\">--</span> <small style=\"font-size:0.7rem;font-weight:400\">RPM</small></div></div>"
 "<div class=\"card\"><div class=\"label\">Active PWM</div><div class=\"val\"><span id=\"v-pwm\">--</span> <small style=\"font-size:0.7rem;font-weight:400\">%</small></div></div>"
 "<div class=\"card\"><div class=\"label\">Profile Stage</div><div class=\"val\" id=\"v-stage\" style=\"color:#aaa\">Idle</div></div>"
-"<div class=\"card\"><div class=\"label\">Stage Progress (RGB LED)</div><div class=\"val\"><span id=\"v-sec\">--</span> <small style=\"font-size:0.7rem;font-weight:400\" id=\"v-tot\">/ -- s</small></div><div style=\"font-size:11px;margin-top:4px;line-height:1.3\"><span style=\"color:#aaa\">&#x25CF; Idle(Grey)</span> <span style=\"color:#4fc3f7\">&#x25CF; Settle(Cyan)</span><br><span style=\"color:#ffb74d\">&#x25CF; Ramp(Amber)</span> <span style=\"color:#81c784\">&#x25CF; Hold(Green)</span> <span style=\"color:#ef5350\">&#x25CF; Drop(Red)</span></div></div>"
+"<div class=\"card\"><div class=\"label\">Stage Progress</div><div class=\"val\"><span id=\"v-sec\">--</span> <small style=\"font-size:0.7rem;font-weight:400\" id=\"v-tot\">/ -- s</small></div></div>"
+"<div class=\"card\"><div class=\"label\">Temperature</div><div class=\"val\"><span id=\"v-temp\">--</span> <small style=\"font-size:0.7rem;font-weight:400\">&deg;C</small></div></div>"
 "<div class=\"card\"><div class=\"label\">Bus Voltage</div><div class=\"val\"><span id=\"v-volt\">--</span> <small style=\"font-size:0.7rem;font-weight:400\">V</small></div></div>"
 "<div class=\"card\"><div class=\"label\">Current</div><div class=\"val\"><span id=\"v-curr\">--</span> <small style=\"font-size:0.7rem;font-weight:400\">mA</small></div></div>"
 "</div>"
@@ -1938,12 +1866,20 @@ static const char INDEX_HTML[] =
 "</div>"
 "</div>"
 "<div class=\"box\">"
-"<div class=\"box-title\">OTA Firmware Update (Upload zephyr.signed.bin)</div>"
-"<div style=\"display:flex;align-items:center;gap:10px;flex-wrap:wrap\">"
-"<input id=\"ota-file\" type=\"file\" accept=\".bin\" style=\"font-size:0.8rem;color:#ccc\">"
-"<button type=\"button\" id=\"btn-ota\" onclick=\"uploadOta()\" style=\"padding:6px 16px;background:#6a1b9a;color:#fff;border:none;border-radius:4px;font-weight:600;cursor:pointer\">&#x2B06; Upload &amp; Reboot</button>"
-"<span id=\"ota-status\" style=\"font-size:0.8rem;color:#aaa\">Ready</span>"
+"<div class=\"box-title\">Dry-Run / Air-Draw PWM Throttling (Auto-Reduce PWM on RPM Rise + mA Drop)</div>"
+"<div style=\"display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px;margin-bottom:10px;align-items:end\">"
+"<div><label style=\"display:flex;align-items:center;gap:6px;font-size:0.8rem;cursor:pointer;padding:4px 0\"><input id=\"th-en\" type=\"checkbox\" checked> Enable Auto-Throttle</label></div>"
+"<div><div class=\"label\">Max PWM Drop X (%)</div><input id=\"th-drop\" type=\"number\" min=\"0\" max=\"100\" value=\"" STRINGIFY(DEFAULT_THROTTLE_MAX_DROP_PCT) "\" style=\"width:100%;background:#2a2a2a;border:1px solid #444;color:#fff;padding:4px 6px;border-radius:4px;box-sizing:border-box\"></div>"
+"<div><div class=\"label\">Slope Y (%/s)</div><input id=\"th-slope\" type=\"number\" min=\"1\" max=\"100\" value=\"" STRINGIFY(DEFAULT_THROTTLE_SLOPE_PCT_S) "\" style=\"width:100%;background:#2a2a2a;border:1px solid #444;color:#fff;padding:4px 6px;border-radius:4px;box-sizing:border-box\"></div>"
+"<div><div class=\"label\">RPM Rise Trigger (%)</div><input id=\"th-rpm\" type=\"number\" min=\"1\" max=\"200\" value=\"" STRINGIFY(DEFAULT_THROTTLE_RPM_RISE_PCT) "\" style=\"width:100%;background:#2a2a2a;border:1px solid #444;color:#fff;padding:4px 6px;border-radius:4px;box-sizing:border-box\"></div>"
+"<div><div class=\"label\">Current Drop Trigger (%)</div><input id=\"th-curr\" type=\"number\" min=\"1\" max=\"100\" value=\"" STRINGIFY(DEFAULT_THROTTLE_CURR_DROP_PCT) "\" style=\"width:100%;background:#2a2a2a;border:1px solid #444;color:#fff;padding:4px 6px;border-radius:4px;box-sizing:border-box\"></div>"
+"<div><div class=\"label\">Cooldown Hold (s)</div><input id=\"th-cd\" type=\"number\" min=\"1\" max=\"120\" value=\"" STRINGIFY(DEFAULT_THROTTLE_COOLDOWN_SEC) "\" style=\"width:100%;background:#2a2a2a;border:1px solid #444;color:#fff;padding:4px 6px;border-radius:4px;box-sizing:border-box\"></div>"
 "</div>"
+"<div style=\"display:flex;align-items:center;gap:10px;flex-wrap:wrap\">"
+"<button type=\"button\" onclick=\"saveThrottle()\" style=\"padding:6px 16px;background:#0288d1;color:#fff;border:none;border-radius:4px;font-weight:600;cursor:pointer\">Apply Throttle Config</button>"
+"<span id=\"throt-status\" style=\"font-size:0.8rem;color:#aaa\">Throttle: Disabled</span>"
+"</div>"
+"<div id=\"throt-diag\" style=\"font-size:0.75rem;color:#9e9e9e;margin-top:6px\"></div>"
 "</div>"
 "<div id=\"tip\"></div>"
 "<script>"
@@ -1964,7 +1900,7 @@ static const char INDEX_HTML[] =
 "tip.style.left=(e.clientX+14)+'px';"
 "tip.style.top=(e.clientY+14)+'px';"
 "const p=pts[hoverIdx];"
-"tip.innerHTML='<b>'+(p.time||'Sample #'+p.id)+'</b><br>RPM: '+p.rpm+'<br>Bus: '+p.volt+' V<br>Current: '+p.curr+' mA';"
+"tip.innerHTML='<b>'+(p.time||'Sample #'+p.id)+'</b><br>RPM: '+p.rpm+'<br>Temp: '+p.temp+' &deg;C<br>Bus: '+p.volt+' V<br>Current: '+p.curr+' mA';"
 "render();"
 "}}"
 "function handleLeave(){hoverIdx=-1;tip.style.display='none';render();}"
@@ -2076,22 +2012,28 @@ static const char INDEX_HTML[] =
 "xC.fillStyle='#ff5252';xC.beginPath();xC.arc(cx,cy,5*window.devicePixelRatio,0,Math.PI*2);xC.fill();"
 "xC.fillStyle='#fff';xC.fillText(Math.round(cp)+'% ('+curSec+'s)',cx+6,cy-4);"
 "}}"
-"let isMotorRunning=false;"
-"function updateStartStopButtons(running){"
-"isMotorRunning=running;"
-"const b1=document.getElementById('btn-toggle-run');if(b1){b1.innerHTML=running?'&#x23F9; Stop (0%)':'&#x25B6; Start';b1.style.background=running?'#c62828':'#2e7d32';}"
-"}"
-"function toggleProfile(){if(isMotorRunning)stopProfile();else startProfile();}"
 "function startProfile(){"
-"fetch('/api/profile/start',{method:'POST'}).then(r=>r.json()).then(j=>{"
-"updateStartStopButtons(true);"
-"}).catch(e=>{});"
+"const t1=parseInt(document.getElementById('t-low').value)||0;"
+"const t2=parseInt(document.getElementById('t-up').value)||0;"
+"const t3=parseInt(document.getElementById('t-high').value)||0;"
+"const t4=parseInt(document.getElementById('t-drop').value)||0;"
+"const pL=parseInt(document.getElementById('p-low').value)||0;"
+"const pH=parseInt(document.getElementById('p-high').value)||0;"
+"const total=t1+t2+t3+t4;"
+"if(total<=0){alert('Total profile duration must be > 0s');return;}"
+"document.getElementById('prof-status').innerText='Starting backend profile...';"
+"fetch('/api/profile/start',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'t_low='+t1+'&p_low='+pL+'&t_up='+t2+'&t_high='+t3+'&p_high='+pH+'&t_drop='+t4})"
+".then(r=>r.json()).then(j=>{"
+"document.getElementById('prof-status').innerHTML='<b>Backend Profile (Loop) Running</b>';"
+"}).catch(e=>{document.getElementById('prof-status').innerText='Communication error';});"
 "}"
 "function stopProfile(){"
-"fetch('/api/profile/stop',{method:'POST'}).then(r=>r.json()).then(j=>{"
-"updateStartStopButtons(false);"
+"document.getElementById('prof-status').innerText='Stopping profile...';"
+"fetch('/api/profile/stop',{method:'POST'})"
+".then(r=>r.json()).then(j=>{"
+"document.getElementById('prof-status').innerText='Status: Stopped (0% PWM)';"
 "drawCurve(-1);"
-"}).catch(e=>{});"
+"}).catch(e=>{document.getElementById('prof-status').innerText='Error stopping';});"
 "}"
 "resize();"
 "fetch('/api/profile/config').then(r=>r.json()).then(cfg=>{"
@@ -2105,6 +2047,28 @@ static const char INDEX_HTML[] =
 "drawCurve(-1);"
 "}"
 "}).catch(e=>{});"
+"function saveThrottle(){"
+"const en=document.getElementById('th-en').checked?1:0;"
+"const md=parseInt(document.getElementById('th-drop').value)||0;"
+"const sl=parseInt(document.getElementById('th-slope').value)||1;"
+"const rr=parseInt(document.getElementById('th-rpm').value)||1;"
+"const cd=parseInt(document.getElementById('th-curr').value)||1;"
+"const co=parseInt(document.getElementById('th-cd').value)||1;"
+"fetch('/api/throttle/config',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'enabled='+en+'&max_drop='+md+'&slope='+sl+'&rpm_rise='+rr+'&curr_drop='+cd+'&cooldown='+co})"
+".then(r=>r.json()).then(j=>{"
+"document.getElementById('throt-status').innerText=j.enabled?'Armed (-'+j.max_drop+'% @ '+j.slope+'%/s)':'Throttle: Disabled';"
+"}).catch(e=>{});"
+"}"
+"fetch('/api/throttle/config').then(r=>r.json()).then(tc=>{"
+"if(tc.enabled!==undefined){"
+"document.getElementById('th-en').checked=(tc.enabled>0);"
+"document.getElementById('th-drop').value=tc.max_drop;"
+"document.getElementById('th-slope').value=tc.slope;"
+"document.getElementById('th-rpm').value=tc.rpm_rise;"
+"document.getElementById('th-curr').value=tc.curr_drop;"
+"document.getElementById('th-cd').value=tc.cooldown;"
+"}"
+"}).catch(e=>{});"
 "const evt=new EventSource('/events');"
 "evt.onmessage=e=>{"
 "try{"
@@ -2115,34 +2079,45 @@ static const char INDEX_HTML[] =
 "window.lastLive={pwm:d.cl_ok?d.pwm:(lp.pwm||0),rpm:d.cl_ok?d.cl_rpm:(lp.rpm||0),pwr:d.cl_ok?d.cl_pwr:Math.round((lp.volt||0)*Math.max(0,lp.curr||0))};"
 "const de=document.getElementById('cl-diff');if(de){if(d.cl_ok){const fp=d.cl_dp/10,fr=d.cl_dr/10;de.innerText='| Live Diff: Power '+(fp>=0?'+':'')+fp.toFixed(1)+'% | RPM '+(fr>=0?'+':'')+fr.toFixed(1)+'% | Power '+d.cl_pwr+'/'+d.cl_bpwr+' mW | RPM '+d.cl_rpm+'/'+d.cl_brpm+' (live/air)';}else{de.innerText='| Live Diff: n/a';}}"
 "if(typeof drawCalChart==='function')drawCalChart();"
-"if(typeof drawStageTimeline==='function')drawStageTimeline(d.stage>0?d.prof_sec:-1);"
-"const sI=(id,v)=>{const el=document.getElementById(id);if(el&&v!==undefined)el.innerText=v;};"
-"sI('v-rpm',d.rpm);"
-"sI('v-volt',d.volt);"
-"sI('v-curr',d.curr);"
-"sI('v-pwm',d.pwm);"
+"document.getElementById('v-rpm').innerText=d.rpm;"
+"document.getElementById('v-temp').innerText=d.temp;"
+"document.getElementById('v-volt').innerText=d.volt;"
+"document.getElementById('v-curr').innerText=d.curr;"
+"if(d.pwm!==undefined)document.getElementById('v-pwm').innerText=d.pwm;"
 "if(d.stage!==undefined){"
 "const stNames=['Idle','Settle / Testing','Increasing','Holding Steady','Decreasing'];"
 "const stColors=['#aaa','#4fc3f7','#81c784','#ffb74d','#ef5350'];"
 "const sName=stNames[d.stage]||('Stage '+d.stage);"
 "const elS=document.getElementById('v-stage');"
-"if(elS){elS.innerText=sName;elS.style.color=stColors[d.stage]||'#fff';}"
+"elS.innerText=sName;elS.style.color=stColors[d.stage]||'#fff';"
 "if(d.stage>0){"
-"updateStartStopButtons(true);"
-"sI('v-sec',(d.prof_sec||0)+'s');"
-"sI('v-tot','/ '+(d.prof_tot||0)+' s');"
-"const ps=document.getElementById('prof-status');if(ps)ps.innerHTML='<b style=\"color:'+(stColors[d.stage]||'#81c784')+'\">Loop Active &bull; '+sName+' ('+d.pwm+'% PWM) &bull; '+(d.prof_sec||0)+'s / '+(d.prof_tot||0)+'s</b>';"
-"if(typeof drawCurve==='function')drawCurve(d.prof_sec);"
+"document.getElementById('v-sec').innerText=(d.prof_sec||0)+'s';"
+"document.getElementById('v-tot').innerText='/ '+(d.prof_tot||0)+' s';"
+"document.getElementById('prof-status').innerHTML='<b style=\"color:'+(stColors[d.stage]||'#81c784')+'\">Loop Active &bull; '+sName+' ('+d.pwm+'% PWM) &bull; '+(d.prof_sec||0)+'s / '+(d.prof_tot||0)+'s</b>';"
+"drawCurve(d.prof_sec);"
 "}else{"
-"updateStartStopButtons(false);"
-"sI('v-sec','--');"
-"sI('v-tot','/ -- s');"
-"const ps=document.getElementById('prof-status');if(ps)ps.innerText='Status: Idle ('+d.pwm+'% PWM)';"
-"if(typeof drawCurve==='function')drawCurve(-1);"
+"document.getElementById('v-sec').innerText='--';"
+"document.getElementById('v-tot').innerText='/ -- s';"
+"document.getElementById('prof-status').innerText='Status: Idle ('+d.pwm+'% PWM)';"
+"drawCurve(-1);"
 "}"
 "}"
 "if(d.clients!==undefined)document.getElementById('badge-sse').innerText='SSE: '+d.clients+' Client'+(d.clients===1?'':'s');"
 "if(d.ntp!==undefined){const nb=document.getElementById('badge-ntp');if(d.ntp){nb.className='badge ok';nb.innerText='NTP: Synced';}else{nb.className='badge';nb.innerText='NTP: Syncing...';}}"
+"if(d.throt!==undefined){const tb=document.getElementById('badge-throt');const ts=document.getElementById('throt-status');const td=document.getElementById('throt-diag');const en=document.getElementById('th-en').checked;"
+"if(d.throt===1){tb.className='badge err';tb.innerText='THROTTLED -'+(d.throt_drop||0)+'%';if(ts)ts.innerText='Dry-Run Active: reducing PWM by '+(d.throt_drop||0)+'%';}"
+"else if(d.throt===2){tb.className='badge err';tb.innerText='RECOVERING -'+(d.throt_drop||0)+'%';if(ts)ts.innerText='Recovering PWM (-'+(d.throt_drop||0)+'%)';}"
+"else if(en){tb.className='badge ok';tb.innerText='Dry-Run: Armed';if(ts)ts.innerText='Armed (Normal)';}"
+"else{tb.className='badge';tb.innerText='Dry-Run: Off';if(ts)ts.innerText='Throttle: Disabled';}"
+"if(td){if(!en){td.innerText='';}else if(d.throt_brpm>0){"
+"const rr=parseInt(document.getElementById('th-rpm').value)||15;"
+"const cd=parseInt(document.getElementById('th-curr').value)||20;"
+"const tgtRpm=Math.round(d.throt_brpm*(1+rr/100));"
+"const tgtMa=Math.round(d.throt_bma*(1-cd/100));"
+"const devRpm=((d.rpm-d.throt_brpm)/d.throt_brpm*100).toFixed(1);"
+"const devMa=(d.throt_bma>0)?((d.curr-d.throt_bma)/d.throt_bma*100).toFixed(1):'0.0';"
+"td.innerHTML='<b>Armed Target:</b> RPM &ge; '+tgtRpm+' (+'+rr+'% from '+d.throt_brpm+') &bull; Curr &le; '+tgtMa+' mA (-'+cd+'% from '+d.throt_bma+' mA)<br><b>Current Deviation:</b> RPM '+(devRpm>=0?'+':'')+devRpm+'% ('+d.rpm+' vs '+d.throt_brpm+') &bull; Curr '+(devMa>=0?'+':'')+devMa+'% ('+d.curr+' vs '+d.throt_bma+' mA)';"
+"}else{td.innerText='Settling baseline (need 2s steady PWM > 0% with RPM > 50 & Curr > 10 mA)...';}}}"
 "render();"
 "}catch(err){}"
 "};"
@@ -2162,12 +2137,9 @@ static const char INDEX_HTML[] =
 "const o1=document.createElement('option');o1.value=f.name;"
 "o1.textContent=f.name+' ('+sz+')'+(f.is_today?' [Today]':'');"
 "if(curDl?f.name===curDl:f.is_today)o1.selected=true;dl.appendChild(o1);"
-"const fnLower=f.name.toLowerCase();"
-"if(fnLower!=='air_cal.csv'&&fnLower!=='water_cal.csv'){"
 "const o2=document.createElement('option');o2.value=f.name;"
 "o2.textContent=f.name+' ('+sz+')'+(f.is_today?' [Today: Recreate]':'');"
 "if(f.name===curCl)o2.selected=true;cl.appendChild(o2);"
-"}"
 "});"
 "}).catch(e=>{}).finally(()=>{"
 "if(btn){btn.innerHTML='&#x21BB; Refresh';btn.disabled=false;}"
@@ -2198,177 +2170,88 @@ static const char INDEX_HTML[] =
 "document.body.innerHTML='<div style=\"font-family:sans-serif;background:#121212;color:#fff;display:flex;flex-direction:column;align-items:center;justify-content:center;height:100vh;margin:0\"><h2 style=\"color:#ffb74d\">&#x1F504; Rebooting Controller...</h2><p style=\"color:#aaa\">Reconnecting to dashboard in <span id=\"cd\">5</span>s</p></div>';"
 "let cnt=5;const tm=setInterval(()=>{cnt--;const el=document.getElementById('cd');if(el)el.innerText=cnt;if(cnt<=0){clearInterval(tm);window.location.reload();}},1000);"
 "}"
-"function uploadOta(){"
-"const fi=document.getElementById('ota-file'),st=document.getElementById('ota-status'),btn=document.getElementById('btn-ota');"
-"if(!fi||!fi.files||fi.files.length===0){alert('Select a zephyr.signed.bin file first');return;}"
-"const f=fi.files[0];"
-"if(!confirm('Flash '+f.name+' ('+Math.round(f.size/1024)+' KB) and reboot?'))return;"
-"btn.disabled=true;st.style.color='#ffb74d';st.innerText='Uploading 0%...';"
-"const xhr=new XMLHttpRequest();"
-"xhr.open('POST','/api/ota',true);"
-"xhr.upload.onprogress=e=>{if(e.lengthComputable)st.innerText='Uploading '+Math.round(e.loaded*100/e.total)+'% ('+Math.round(e.loaded/1024)+' KB)...';};"
-"xhr.onload=()=>{btn.disabled=false;if(xhr.status===200){st.style.color='#81c784';st.innerText='OTA complete! Rebooting into new firmware...';"
-"setTimeout(()=>{document.body.innerHTML='<div style=\"font-family:sans-serif;background:#121212;color:#fff;display:flex;flex-direction:column;align-items:center;justify-content:center;height:100vh;margin:0\"><h2 style=\"color:#81c784\">&#x2705; OTA Complete &bull; Rebooting...</h2><p style=\"color:#aaa\">MCUboot swapping image, reconnecting in <span id=\"cd\">12</span>s</p></div>';"
-"let cnt=12;const tm=setInterval(()=>{cnt--;const el=document.getElementById('cd');if(el)el.innerText=cnt;if(cnt<=0){clearInterval(tm);window.location.reload();}},1000);},400);"
-"}else{st.style.color='#ef9a9a';st.innerText='OTA failed: '+xhr.status+' '+xhr.responseText;}};"
-"xhr.onerror=()=>{btn.disabled=false;st.style.color='#ef9a9a';st.innerText='OTA upload error';};"
-"xhr.send(f);"
-"}"
 "loadCsvList();"
 "(function(){"
 "const card=document.createElement('div');card.className='box';"
-"card.innerHTML='<div class=\"box-title\">Air/Water Calibration &amp; Closed-Loop Control</div>'"
+"card.innerHTML='<div class=\"box-title\">Air Calibration &amp; Closed-Loop Control</div>'"
 "+'<div style=\"display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:10px\">'"
-"+'<button class=\"btn\" onclick=\"startAirCal()\">Run Air Cal (Format SD)</button>'"
-"+'<button class=\"btn\" style=\"background:#0288d1\" onclick=\"startWaterCal()\">Run Water Cal (Optional)</button>'"
-"+'<span id=\"cl-badge\" class=\"badge\">Air Cal: --</span>'"
-"+'<span id=\"water-badge\" class=\"badge\">Water Cal: --</span>'"
+"+'<button class=\"btn\" onclick=\"startAirCal()\">Run Air Calibration (Formats SD)</button>'"
+"+'<button class=\"btn\" style=\"background:#c62828\" onclick=\"stopProfile()\">&#x23F9; Stop Motor</button>'"
+"+'<button class=\"btn\" style=\"background:#2e7d32\" onclick=\"startProfile()\">&#x25B6; Run Loop</button>'"
+"+'<span id=\"cl-badge\" class=\"badge\">Closed-Loop: --</span>'"
 "+'<span id=\"cal-stat\" style=\"color:#aaa;font-size:13px\">Loading...</span>'"
 "+'<span id=\"cl-diff\" style=\"color:#4fc3f7;font-size:13px;font-weight:bold\"></span></div>'"
-"+'<canvas id=\"stageTimeline\" width=\"1280\" height=\"72\" style=\"width:100%;height:72px;background:#1a1a1a;border-radius:6px;margin-bottom:10px\"></canvas>'"
 "+'<canvas id=\"calChart\" width=\"1280\" height=\"800\" style=\"width:100%;height:620px;background:#1a1a1a;border-radius:6px;margin-bottom:10px\"></canvas>'"
 "+'<div style=\"display:grid;grid-template-columns:repeat(6,1fr);gap:8px;font-size:12px\">'"
 "+'<style>.cl-in{width:100%;box-sizing:border-box;margin-top:2px;}</style>'"
-"+'<label>Start PWM %<input class=\"cl-in\" id=\"cl-spwm\" type=\"number\" min=\"10\" max=\"100\"></label>'"
+"+'<label>Enabled (0/1)<input class=\"cl-in\" id=\"cl-en\" type=\"number\" min=\"0\" max=\"1\"></label>'"
+"+'<label>Target Max Speed %<input class=\"cl-in\" id=\"cl-tmax\" type=\"number\" min=\"1\" max=\"100\"></label>'"
 "+'<label>Lower Speed Clip %<input class=\"cl-in\" id=\"cl-clip\" type=\"number\" min=\"0\" max=\"100\"></label>'"
-"+'<label>Check seconds<input class=\"cl-in\" id=\"cl-csec\" type=\"number\" min=\"1\" max=\"60\"></label>'"
+"+'<label>Start PWM %<input class=\"cl-in\" id=\"cl-spwm\" type=\"number\" min=\"0\" max=\"100\"></label>'"
+"+'<label>Check Up (s)<input class=\"cl-in\" id=\"cl-cup\" type=\"number\" min=\"1\" max=\"60\"></label>'"
+"+'<label>Check Down (s)<input class=\"cl-in\" id=\"cl-cdn\" type=\"number\" min=\"1\" max=\"60\"></label>'"
+"+'<label>Gain Up %<input class=\"cl-in\" id=\"cl-gup\" type=\"number\" min=\"1\" max=\"50\"></label>'"
 "+'<label>Gain Down %<input class=\"cl-in\" id=\"cl-gdn\" type=\"number\" min=\"1\" max=\"50\"></label>'"
-"+'<label>Down Thresh %<input class=\"cl-in\" id=\"cl-dth\" type=\"number\"></label>'"
+"+'<label>Up Thresh % (@100%)<input class=\"cl-in\" id=\"cl-uth\" type=\"number\"></label>'"
+"+'<label>Down Thresh % (@100%)<input class=\"cl-in\" id=\"cl-dth\" type=\"number\"></label>'"
 "+'<label>RPM Shift %<input class=\"cl-in\" id=\"cl-rsh\" type=\"number\" min=\"-50\" max=\"50\"></label>'"
 "+'<label>Power Shift %<input class=\"cl-in\" id=\"cl-psh\" type=\"number\" min=\"-50\" max=\"50\"></label>'"
-"+'<label>RPM Drop %<input class=\"cl-in\" id=\"cl-rdp\" type=\"number\" min=\"0\" max=\"50\"></label>'"
-"+'<label>Dead Detect (s)<input class=\"cl-in\" id=\"cl-ddet\" type=\"number\" min=\"0\" max=\"300\"></label>'"
-"+'<label>Stage Total (s)<input class=\"cl-in\" id=\"cl-stot\" type=\"number\" min=\"1\" max=\"3600\"></label>'"
-"+'<label>Cutoff (s)<input class=\"cl-in\" id=\"cl-scut\" type=\"number\" min=\"1\" max=\"3600\"></label>'"
+"+'<label>RPM Drop % (water)<input class=\"cl-in\" id=\"cl-rdp\" type=\"number\" min=\"0\" max=\"50\"></label>'"
 "+'</div><button class=\"btn\" style=\"margin-top:8px\" onclick=\"saveCL()\">Apply Closed-Loop</button>';"
-"document.querySelectorAll('.box').forEach(b=>{const t=b.querySelector('.box-title');if(t&&(t.textContent.includes('4-Stage PWM')||t.textContent.includes('Motor RPM History')))b.style.display='none';if(t&&t.textContent.includes('Voltage'))t.innerHTML='Voltage, Current &amp; Motor RPM History (Dual Y-Axis)';});"
+"document.querySelectorAll('.box').forEach(b=>{const t=b.querySelector('.box-title');if(t&&(t.textContent.includes('4-Stage PWM')||t.textContent.includes('Dry-Run')||t.textContent.includes('Motor RPM History')))b.style.display='none';if(t&&t.textContent.includes('Voltage'))t.innerHTML='Voltage, Current &amp; Motor RPM History (Dual Y-Axis)';});"
+"const bt=document.getElementById('badge-throt');if(bt)bt.style.display='none';"
 "document.body.appendChild(card);"
 "})();"
 "let calData=null;"
-"function startAirCal(){if(!confirm('Format SD card and run air calibration (Start PWM -> 10%)?'))return;fetch('/api/cal_start?type=air').then(()=>pollCal());}"
-"function startWaterCal(){if(!confirm('Run water calibration (Start PWM -> 10%) without formatting SD?'))return;fetch('/api/cal_start?type=water').then(()=>pollCal());}"
+"function startAirCal(){if(!confirm('Format SD card and run 0-100% air calibration?'))return;fetch('/api/cal_start').then(()=>pollCal());}"
 "function saveCL(){"
-"const ddet=parseInt(document.getElementById('cl-ddet').value)||0;"
-"const scut=parseInt(document.getElementById('cl-scut').value)||1;"
-"let stot=parseInt(document.getElementById('cl-stot').value)||1;"
-"if(stot<scut+ddet){stot=scut+ddet;document.getElementById('cl-stot').value=stot;}"
-"const q='start_pwm_pct='+document.getElementById('cl-spwm').value"
-"+'&lower_clip_pct='+document.getElementById('cl-clip').value"
-"+'&check_sec='+document.getElementById('cl-csec').value"
-"+'&gain_down_pct='+document.getElementById('cl-gdn').value"
-"+'&dn_thresh_pct='+document.getElementById('cl-dth').value"
-"+'&cal_rpm_shift_pct='+document.getElementById('cl-rsh').value"
-"+'&cal_pwr_shift_pct='+document.getElementById('cl-psh').value"
-"+'&rpm_drop_pct='+document.getElementById('cl-rdp').value"
-"+'&dead_detect_sec='+ddet"
-"+'&stage_total_sec='+stot"
-"+'&cutoff_sec='+scut;"
+"const q='enabled='+document.getElementById('cl-en').value+'&target_max_pct='+document.getElementById('cl-tmax').value"
+"+'&lower_clip_pct='+document.getElementById('cl-clip').value+'&start_pwm_pct='+document.getElementById('cl-spwm').value"
+"+'&check_up_sec='+document.getElementById('cl-cup').value+'&check_down_sec='+document.getElementById('cl-cdn').value"
+"+'&gain_up_pct='+document.getElementById('cl-gup').value+'&gain_down_pct='+document.getElementById('cl-gdn').value"
+"+'&up_thresh_pct='+document.getElementById('cl-uth').value+'&dn_thresh_pct='+document.getElementById('cl-dth').value"
+"+'&cal_rpm_shift_pct='+document.getElementById('cl-rsh').value+'&cal_pwr_shift_pct='+document.getElementById('cl-psh').value+'&rpm_drop_pct='+document.getElementById('cl-rdp').value;"
 "fetch('/api/closed_loop?'+q).then(()=>pollCal());"
-"}"
-"let lastProfSec=-1;"
-"function drawStageTimeline(curSec){"
-"if(curSec!==undefined)lastProfSec=curSec;"
-"const c=document.getElementById('stageTimeline');if(!c||!calData||!calData.cl)return;"
-"const ctx=c.getContext('2d');const W=c.width,H=c.height;"
-"ctx.clearRect(0,0,W,H);ctx.fillStyle='#1a1a1a';ctx.fillRect(0,0,W,H);"
-"const cl=calData.cl,tot=Math.max(1,cl.stage_total_sec||90),dd=Math.max(0,cl.dead_detect_sec||0),cut=Math.max(0,cl.cutoff_sec||0);"
-"const cutAt=Math.min(tot,dd+cut),pad=24,bw=W-pad*2,y0=28,bh=24;"
-"const x0=pad,x1=pad+(dd/tot)*bw,x2=pad+(cutAt/tot)*bw,x3=pad+bw;"
-"ctx.fillStyle='#ccc';ctx.font='bold 12px sans-serif';ctx.textAlign='center';"
-"ctx.fillText('Stage Total: '+tot+'s',pad+bw/2,18);"
-"if(dd>0){ctx.fillStyle='rgba(79,195,247,0.35)';ctx.fillRect(x0,y0,x1-x0,bh);ctx.strokeStyle='#4fc3f7';ctx.strokeRect(x0,y0,x1-x0,bh);ctx.fillStyle='#4fc3f7';ctx.fillText('Dead Detect ('+dd+'s)',(x0+x1)/2,y0+16);}"
-"if(cutAt>dd){ctx.fillStyle='rgba(129,199,132,0.35)';ctx.fillRect(x1,y0,x2-x1,bh);ctx.strokeStyle='#81c784';ctx.strokeRect(x1,y0,x2-x1,bh);ctx.fillStyle='#81c784';ctx.fillText('Active / Cutoff ('+cut+'s)',(x1+x2)/2,y0+16);}"
-"if(tot>cutAt){ctx.fillStyle='rgba(239,83,80,0.3)';ctx.fillRect(x2,y0,x3-x2,bh);ctx.strokeStyle='#ef5350';ctx.strokeRect(x2,y0,x3-x2,bh);ctx.fillStyle='#ef5350';ctx.fillText('Off ('+(tot-cutAt)+'s)',(x2+x3)/2,y0+16);}"
-"ctx.fillStyle='#888';ctx.font='11px sans-serif';ctx.textAlign='left';ctx.fillText('0s',x0,H-5);"
-"if(dd>0){ctx.textAlign='center';ctx.fillText(dd+'s',x1,H-5);}"
-"if(cutAt>dd&&cutAt<tot){ctx.textAlign='center';ctx.fillText(cutAt+'s',x2,H-5);}"
-"ctx.textAlign='right';ctx.fillText(tot+'s',x3,H-5);"
-"if(lastProfSec>=0&&lastProfSec<=tot){const xc=pad+(lastProfSec/tot)*bw;ctx.strokeStyle='#ffeb3b';ctx.lineWidth=2;ctx.beginPath();ctx.moveTo(xc,y0-4);ctx.lineTo(xc,y0+bh+4);ctx.stroke();ctx.lineWidth=1;}"
-"ctx.textAlign='left';"
 "}"
 "function drawCalChart(){"
 "const c=document.getElementById('calChart');if(!c||!calData)return;const ctx=c.getContext('2d');const W=c.width,H=c.height;"
 "ctx.clearRect(0,0,W,H);ctx.fillStyle='#1a1a1a';ctx.fillRect(0,0,W,H);"
 "const pts=calData.points||[];if(pts.length<2)return;"
-"const maxR=calData.max_rpm_103_ceil||5500;let maxP=100;"
-"pts.forEach(p=>{if((p.pwr||0)>maxP)maxP=p.pwr;if((p.wpwr||0)>maxP)maxP=p.wpwr;});maxP=Math.ceil(maxP*1.2);"
+"const maxR=calData.max_rpm_103_ceil||5500;let maxP=100;pts.forEach(p=>{if((p.pup||0)>maxP)maxP=p.pup;if((p.pdn||0)>maxP)maxP=p.pdn;});maxP=Math.ceil(maxP*1.2);"
 "const px=pwm=>40+(pwm/100)*(W-80),pyR=r=>H-25-(r/maxR)*(H-45),pyP=p=>H-25-(p/maxP)*(H-45);"
-"/* Water Drifting Range Shading if water cal exists */"
-"if(calData.water_valid){"
-"ctx.fillStyle='rgba(3,169,244,0.12)';"
-"ctx.beginPath();"
-"pts.forEach((p,i)=>{const x=px(p.pwm),y=pyR(p.rpm||0);if(i===0)ctx.moveTo(x,y);else ctx.lineTo(x,y);});"
-"for(let i=pts.length-1;i>=0;i--){const p=pts[i];ctx.lineTo(px(p.pwm),pyR(p.wrpm||p.rpm||0));}"
-"ctx.closePath();ctx.fill();"
-"ctx.fillStyle='rgba(255,152,0,0.12)';"
-"ctx.beginPath();"
-"pts.forEach((p,i)=>{const x=px(p.pwm),y=pyP(p.pwr||0);if(i===0)ctx.moveTo(x,y);else ctx.lineTo(x,y);});"
-"for(let i=pts.length-1;i>=0;i--){const p=pts[i];ctx.lineTo(px(p.pwm),pyP(p.wpwr||p.pwr||0));}"
-"ctx.closePath();ctx.fill();"
-"/* Water Curves */"
-"ctx.strokeStyle='#0288d1';ctx.lineWidth=1.5;ctx.setLineDash([4,2]);ctx.beginPath();"
-"pts.forEach((p,i)=>{const x=px(p.pwm),y=pyR(p.wrpm||0);if(i===0)ctx.moveTo(x,y);else ctx.lineTo(x,y);});ctx.stroke();ctx.setLineDash([]);"
-"ctx.strokeStyle='#f57c00';ctx.lineWidth=1.5;ctx.setLineDash([4,2]);ctx.beginPath();"
-"pts.forEach((p,i)=>{const x=px(p.pwm),y=pyP(p.wpwr||0);if(i===0)ctx.moveTo(x,y);else ctx.lineTo(x,y);});ctx.stroke();ctx.setLineDash([]);"
-"}"
-"/* Air Curves */"
-"ctx.strokeStyle='#4fc3f7';ctx.lineWidth=2;ctx.beginPath();"
-"pts.forEach((p,i)=>{const x=px(p.pwm),y=pyR(p.rpm||0);if(i===0)ctx.moveTo(x,y);else ctx.lineTo(x,y);});ctx.stroke();"
-"ctx.strokeStyle='#ffb74d';ctx.lineWidth=2;ctx.beginPath();"
-"pts.forEach((p,i)=>{const x=px(p.pwm),y=pyP(p.pwr||0);if(i===0)ctx.moveTo(x,y);else ctx.lineTo(x,y);});ctx.stroke();"
-"/* Down Threshold Curve */"
-"const cl=calData.cl||{};const dth=cl.dn_thresh_pct||25;"
+"ctx.strokeStyle='#4fc3f7';ctx.lineWidth=2;ctx.beginPath();pts.forEach((p,i)=>{const x=px(p.pwm),y=pyR(p.rup||0);if(i===0)ctx.moveTo(x,y);else ctx.lineTo(x,y);});ctx.stroke();"
+"ctx.strokeStyle='#0288d1';ctx.lineWidth=1.5;ctx.setLineDash([4,2]);ctx.beginPath();pts.forEach((p,i)=>{const x=px(p.pwm),y=pyR(p.rdn||p.rup||0);if(i===0)ctx.moveTo(x,y);else ctx.lineTo(x,y);});ctx.stroke();ctx.setLineDash([]);"
+"ctx.strokeStyle='#ffb74d';ctx.lineWidth=2;ctx.beginPath();pts.forEach((p,i)=>{const x=px(p.pwm),y=pyP(p.pup||0);if(i===0)ctx.moveTo(x,y);else ctx.lineTo(x,y);});ctx.stroke();"
+"ctx.strokeStyle='#f57c00';ctx.lineWidth=1.5;ctx.setLineDash([4,2]);ctx.beginPath();pts.forEach((p,i)=>{const x=px(p.pwm),y=pyP(p.pdn||p.pup||0);if(i===0)ctx.moveTo(x,y);else ctx.lineTo(x,y);});ctx.stroke();ctx.setLineDash([]);"
+"const cl=calData.cl||{};const uth=cl.up_thresh_pct||15,dth=cl.dn_thresh_pct||5;"
+"ctx.strokeStyle='#4caf50';ctx.lineWidth=1.5;ctx.setLineDash([3,3]);ctx.beginPath();"
+"pts.forEach((p,i)=>{const effUp=Math.max(1,(uth*p.pwm+50)/100);const pupTh=(p.pup||0)*(1+effUp/100);const x=px(p.pwm),y=pyP(pupTh);if(i===0)ctx.moveTo(x,y);else ctx.lineTo(x,y);});ctx.stroke();"
 "ctx.strokeStyle='#e53935';ctx.lineWidth=1.5;ctx.setLineDash([3,3]);ctx.beginPath();"
-"pts.forEach((p,i)=>{"
-"let pdnTh=0;"
-"if(calData.water_valid&&typeof p.wpwr!=='undefined'){"
-"const bp=p.pwr||0,wp=p.wpwr||0;"
-"pdnTh=bp+((wp-bp)*dth)/100;"
-"}else{"
-"const effDn=Math.max(1,(dth*p.pwm+50)/100);"
-"pdnTh=(p.pwr||0)*(1+effDn/100);"
+"pts.forEach((p,i)=>{const effDn=Math.max(1,(dth*p.pwm+50)/100);const pdnTh=(p.pdn||p.pup||0)*(1+effDn/100);const x=px(p.pwm),y=pyP(pdnTh);if(i===0)ctx.moveTo(x,y);else ctx.lineTo(x,y);});ctx.stroke();ctx.setLineDash([]);"
+"ctx.font='11px sans-serif';ctx.fillStyle='#4caf50';ctx.fillText('--- Increase Thresh (Pwr Up)',px(12),18);"
+"ctx.fillStyle='#e53935';ctx.fillText('--- Decrease Thresh (Pwr Dn)',px(48),18);"
+"if(typeof pts!=='undefined'&&window.lastLive){const lp=window.lastLive;ctx.fillStyle='#66bb6a';ctx.beginPath();ctx.arc(px(lp.pwm),pyR(lp.rpm),5,0,Math.PI*2);ctx.fill();ctx.fillStyle='#ef5350';ctx.beginPath();ctx.arc(px(lp.pwm),pyP(lp.pwr),5,0,Math.PI*2);ctx.fill();"
 "}"
-"const x=px(p.pwm),y=pyP(pdnTh);"
-"if(i===0)ctx.moveTo(x,y);else ctx.lineTo(x,y);"
-"});ctx.stroke();ctx.setLineDash([]);"
-"ctx.font='11px sans-serif';ctx.fillStyle='#4fc3f7';ctx.fillText('\u2022 Air RPM',px(10),18);"
-"ctx.fillStyle='#ffb74d';ctx.fillText('\u2022 Air Power (mW)',px(28),18);"
-"if(calData.water_valid){ctx.fillStyle='#0288d1';ctx.fillText('--- Water RPM',px(48),18);ctx.fillStyle='#f57c00';ctx.fillText('--- Water Power',px(66),18);}"
-"ctx.fillStyle='#e53935';ctx.fillText('--- Decrease Thresh',px(82),18);"
-"if(typeof pts!=='undefined'&&window.lastLive){const lp=window.lastLive;ctx.fillStyle='#66bb6a';ctx.beginPath();ctx.arc(px(lp.pwm),pyR(lp.rpm),5,0,Math.PI*2);ctx.fill();ctx.fillStyle='#ef5350';ctx.beginPath();ctx.arc(px(lp.pwm),pyP(lp.pwr),5,0,Math.PI*2);ctx.fill();}"
 "}"
-"function applyCalData(d){"
+"function pollCal(){"
+"fetch('/api/cal_data').then(r=>r.json()).then(d=>{"
 "calData=d;"
 "const st=document.getElementById('cal-stat');"
 "const cb=document.getElementById('cl-badge');"
-"if(cb){cb.className=d.valid?'badge ok':'badge';cb.innerText=d.valid?'Air Cal: Loaded':'Air Cal: Needed';}"
-"const wb=document.getElementById('water-badge');"
-"if(wb){wb.className=d.water_valid?'badge ok':'badge';wb.innerText=d.water_valid?'Water Cal: Loaded':'Water Cal: None';}"
-"let statTxt='';"
-"if(d.active)statTxt='Air Calibrating step '+(d.step+1)+'/'+d.total_steps+' (Ramp DOWN)...';"
-"else if(d.water_active)statTxt='Water Calibrating step '+(d.step+1)+'/'+d.total_steps+' (Ramp DOWN)...';"
-"else if(d.valid)statTxt='Air Cal Loaded (Max: '+d.max_rpm_103_ceil+' RPM)'+(d.water_valid?' + Water Cal Loaded':'');"
-"else statTxt='Not calibrated';"
-"if(st)st.innerText=statTxt;"
+"if(cb&&d.cl){cb.className=d.cl.enabled?'badge ok':'badge';cb.innerText=d.cl.enabled?'Closed-Loop: ON':'Closed-Loop: OFF';}"
+"if(st)st.innerText=d.active?('Calibrating step '+d.step+'/'+" STRINGIFY(AIR_CAL_TOTAL_STEPS) "+' ('+(d.step<=19?'DOWN':'UP')+')...'):(d.valid?('Saved (Max 103% ceil: '+d.max_rpm_103_ceil+' RPM)'):'Not calibrated');"
 "if(d.cl&&!document.activeElement.id.startsWith('cl-')){"
-"document.getElementById('cl-spwm').value=d.cl.start_pwm_pct;"
-"document.getElementById('cl-clip').value=d.cl.lower_clip_pct;"
-"document.getElementById('cl-csec').value=d.cl.check_sec;"
-"document.getElementById('cl-gdn').value=d.cl.gain_down_pct;"
-"document.getElementById('cl-dth').value=d.cl.dn_thresh_pct;"
-"document.getElementById('cl-rsh').value=d.cl.cal_rpm_shift_pct;"
-"document.getElementById('cl-psh').value=d.cl.cal_pwr_shift_pct;"
-"document.getElementById('cl-rdp').value=d.cl.rpm_drop_pct;"
-"document.getElementById('cl-ddet').value=d.cl.dead_detect_sec!==undefined?d.cl.dead_detect_sec:5;"
-"document.getElementById('cl-stot').value=d.cl.stage_total_sec;"
-"document.getElementById('cl-scut').value=d.cl.cutoff_sec;"
+"document.getElementById('cl-en').value=d.cl.enabled;document.getElementById('cl-tmax').value=d.cl.target_max_pct;"
+"document.getElementById('cl-clip').value=d.cl.lower_clip_pct;document.getElementById('cl-spwm').value=d.cl.start_pwm_pct;"
+"document.getElementById('cl-cup').value=d.cl.check_up_sec;document.getElementById('cl-cdn').value=d.cl.check_down_sec;"
+"document.getElementById('cl-gup').value=d.cl.gain_up_pct;document.getElementById('cl-gdn').value=d.cl.gain_down_pct;"
+"document.getElementById('cl-uth').value=d.cl.up_thresh_pct;document.getElementById('cl-dth').value=d.cl.dn_thresh_pct;"
+"document.getElementById('cl-rsh').value=d.cl.cal_rpm_shift_pct;document.getElementById('cl-psh').value=d.cl.cal_pwr_shift_pct;document.getElementById('cl-rdp').value=d.cl.rpm_drop_pct;"
 "}"
 "drawCalChart();"
-"drawStageTimeline();"
+"}).catch(()=>{});"
 "}"
-"function pollCal(){fetch('/api/cal_data').then(r=>r.json()).then(applyCalData).catch(()=>{});}"
-"if(typeof evt!=='undefined')evt.addEventListener('cal',e=>{try{applyCalData(JSON.parse(e.data));}catch(err){}});"
-"pollCal();"
+"pollCal();setInterval(pollCal,2000);"
 "</script></body></html>";
 
 static int get_query_param_int(const char *req, const char *param, int default_val)
@@ -2631,11 +2514,7 @@ static void wifi_mgmt_event_handler(struct net_mgmt_event_callback *cb,
 			if (net_addr_pton(AF_INET, CONFIG_APP_STATIC_IP, &ip_addr) == 0) {
 				net_if_ipv4_addr_rm(iface, &ip_addr);
 			}
-		} else {
-			net_dhcpv4_stop(iface);
 		}
-#else
-		net_dhcpv4_stop(iface);
 #endif
 		break;
 	}
@@ -2725,54 +2604,37 @@ static void wifi_http_thread_fn(void *p1, void *p2, void *p3)
 	for (int i = 0; i < MAX_SSE_CLIENTS; i++) {
 		sse_clients[i].fd = -1;
 		sse_clients[i].last_sent_id = 0;
-		sse_clients[i].connect_seq = 0;
-		sse_clients[i].fail_cnt = 0;
 	}
 
 	int server_fd = -1;
+
+	/* Pre-configure static IP on interface so driver adopts it immediately */
+	if (iface) {
+		apply_static_ip_if_configured(iface);
+	}
 
 	last_reconnect_attempt = k_uptime_get();
 
 	/* Trigger initial connection attempt */
 	trigger_wifi_connect();
 
-	uint32_t wifi_retry_fail_cnt = 0;
-
 	while (1) {
 		int64_t now = k_uptime_get();
 
 		/* Auto-reconnect supervisor: non-blocking, guarded against overlapping connection attempts */
-		if (wifi_connected) {
-			wifi_retry_fail_cnt = 0;
-		} else {
+		if (!wifi_connected) {
 			if (wifi_connecting) {
 				/* Watchdog: If in-flight connection has been waiting > 15s without driver callback, reset driver state */
 				if (now - last_connect_start_ms > 15000) {
 					printk("[Wi-Fi] Connection attempt timed out (15s). Resetting driver state...\n");
 					net_mgmt(NET_REQUEST_WIFI_DISCONNECT, iface, NULL, 0);
 					wifi_connecting = false;
-					wifi_retry_fail_cnt++;
 					last_reconnect_attempt = now;
 				}
 			} else {
-				if (wifi_retry_fail_cnt >= 10U) {
-					printk("[Wi-Fi] %u consecutive reconnect failures -> rebooting to reset radio...\n",
-					       wifi_retry_fail_cnt);
-					k_msleep(200);
-					sys_reboot(SYS_REBOOT_COLD);
-				}
-				/* Spaced backoff: 10s, 20s, 30s, 60s max to prevent AP log clutter */
-				int64_t backoff_ms = 10000LL;
-				if (wifi_retry_fail_cnt >= 4U) {
-					backoff_ms = 60000LL;
-				} else if (wifi_retry_fail_cnt >= 2U) {
-					backoff_ms = 30000LL;
-				} else if (wifi_retry_fail_cnt >= 1U) {
-					backoff_ms = 20000LL;
-				}
-				if (now - last_reconnect_attempt > backoff_ms) {
+				/* If disconnected and idle, retry every 10 seconds */
+				if (now - last_reconnect_attempt > 10000) {
 					last_reconnect_attempt = now;
-					wifi_retry_fail_cnt++;
 					trigger_wifi_connect();
 				}
 			}
@@ -2780,7 +2642,12 @@ static void wifi_http_thread_fn(void *p1, void *p2, void *p3)
 
 		/* If disconnected or IP lost, clean up dead client sockets */
 		if (!wifi_has_ip) {
-			close_all_sse_clients();
+			for (int i = 0; i < MAX_SSE_CLIENTS; i++) {
+				if (sse_clients[i].fd >= 0) {
+					close(sse_clients[i].fd);
+					sse_clients[i].fd = -1;
+				}
+			}
 			if (server_fd >= 0) {
 				close(server_fd);
 				server_fd = -1;
@@ -2840,13 +2707,11 @@ static void wifi_http_thread_fn(void *p1, void *p2, void *p3)
 
 		int poll_ret = poll(pfd, num_fds, 100);
 
-		if (poll_ret > 0 && (pfd[0].revents & (ZSOCK_POLLERR | ZSOCK_POLLHUP | ZSOCK_POLLNVAL))) {
-			printk("[HTTP Server] Server listening socket error, recycling server & SSE sockets...\n");
-			close_all_sse_clients();
+		if (poll_ret > 0 && (pfd[0].revents & (ZSOCK_POLLERR | ZSOCK_POLLHUP))) {
+			printk("[HTTP Server] Server listening socket error, recycling...\n");
 			close(server_fd);
 			server_fd = -1;
-			k_sleep(K_MSEC(250));
-			continue;
+			break;
 		}
 
 		if (poll_ret > 0 && (pfd[0].revents & ZSOCK_POLLIN)) {
@@ -2855,148 +2720,11 @@ static void wifi_http_thread_fn(void *p1, void *p2, void *p3)
 			int client_fd = accept(server_fd, (struct sockaddr *)&client_addr, &client_len);
 
 			if (client_fd >= 0) {
-				static char rx_buf[1536];
-				rx_buf[0] = '\0';
-
-				struct zsock_pollfd init_pfd = {
-					.fd = client_fd,
-					.events = ZSOCK_POLLIN | ZSOCK_POLLERR | ZSOCK_POLLHUP,
-					.revents = 0,
-				};
-				int init_pr = poll(&init_pfd, 1, 1000);
-				if (init_pr <= 0 || (init_pfd.revents & (ZSOCK_POLLERR | ZSOCK_POLLHUP | ZSOCK_POLLNVAL))) {
-					close(client_fd);
-					continue;
-				}
-
-				int rlen = recv(client_fd, rx_buf, sizeof(rx_buf) - 1, ZSOCK_MSG_DONTWAIT);
-				if (rlen <= 0) {
-					close(client_fd);
-					continue;
-				}
+				char rx_buf[1536] = {0};
+				int rlen = recv(client_fd, rx_buf, sizeof(rx_buf) - 1, 0);
 				if (rlen > 0) {
 					rx_buf[rlen] = '\0';
-					if (strncmp(rx_buf, "POST /api/ota", 13) == 0) {
-						/* Ensure full HTTP headers are received before streaming binary OTA body */
-						char *hdr_end = strstr(rx_buf, "\r\n\r\n");
-						int64_t hdr_deadline = k_uptime_get() + 500;
-						while (!hdr_end && rlen < (int)sizeof(rx_buf) - 1 && k_uptime_get() < hdr_deadline) {
-							struct zsock_pollfd rpfd = { .fd = client_fd, .events = ZSOCK_POLLIN };
-							if (poll(&rpfd, 1, 50) > 0) {
-								int more = recv(client_fd, rx_buf + rlen, sizeof(rx_buf) - 1 - rlen, 0);
-								if (more <= 0) break;
-								rlen += more;
-								rx_buf[rlen] = '\0';
-								hdr_end = strstr(rx_buf, "\r\n\r\n");
-							}
-						}
-
-						int content_len = 0;
-						if (hdr_end) {
-							const char *cl = strstr(rx_buf, "Content-Length:");
-							if (!cl) cl = strstr(rx_buf, "content-length:");
-							if (cl && cl < hdr_end) {
-								content_len = atoi(cl + 15);
-							}
-						}
-
-						if (!hdr_end || content_len <= 0 || content_len > (1792 * 1024)) {
-							const char *bad = "HTTP/1.1 400 Bad Request\r\nContent-Length: 23\r\nConnection: close\r\n\r\nInvalid OTA image size\n";
-							send_all(client_fd, bad, strlen(bad));
-							close(client_fd);
-							continue;
-						}
-
-						int hdr_len = (int)(hdr_end - rx_buf) + 4;
-						static struct flash_img_context ota_ctx;
-						memset(&ota_ctx, 0, sizeof(ota_ctx));
-						int ota_rc = flash_img_init(&ota_ctx);
-						int total_rx = 0;
-						printk("[OTA] Receiving %d bytes into slot1...\n", content_len);
-
-						int initial_body = rlen - hdr_len;
-						if (ota_rc == 0 && initial_body > 0) {
-							int to_write = (initial_body > content_len) ? content_len : initial_body;
-							ota_rc = flash_img_buffered_write(&ota_ctx, (const uint8_t *)(rx_buf + hdr_len),
-							                                  (size_t)to_write, false);
-							total_rx += to_write;
-						}
-
-						static uint8_t ota_chunk[1024];
-						while (ota_rc == 0 && total_rx < content_len) {
-							struct zsock_pollfd opfd = { .fd = client_fd, .events = ZSOCK_POLLIN };
-							int pr = poll(&opfd, 1, 5000);
-							if (pr <= 0) {
-								ota_rc = -ETIMEDOUT;
-								break;
-							}
-							int rem = content_len - total_rx;
-							int want = (rem > (int)sizeof(ota_chunk)) ? (int)sizeof(ota_chunk) : rem;
-							int n = recv(client_fd, ota_chunk, (size_t)want, 0);
-							if (n < 0) {
-								if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
-									continue;
-								}
-								ota_rc = -errno;
-								break;
-							}
-							if (n == 0) {
-								ota_rc = -ECONNRESET;
-								break;
-							}
-							ota_rc = flash_img_buffered_write(&ota_ctx, ota_chunk, (size_t)n, false);
-							total_rx += n;
-						}
-
-						if (ota_rc == 0) {
-							ota_rc = flash_img_buffered_write(&ota_ctx, NULL, 0, true);
-						}
-
-						if (ota_ctx.flash_area != NULL) {
-							flash_area_close(ota_ctx.flash_area);
-							ota_ctx.flash_area = NULL;
-						}
-
-						if (ota_rc == 0) {
-							ota_rc = boot_request_upgrade(BOOT_UPGRADE_TEST);
-						}
-
-						if (ota_rc == 0) {
-							printk("[OTA] Wrote %d bytes, upgrade requested! Rebooting...\n", total_rx);
-							char ok_body[96];
-							int blen = snprintf(ok_body, sizeof(ok_body),
-							                    "{\"status\":\"ok\",\"bytes\":%d,\"rebooting\":true}\r\n", total_rx);
-							char ok_hdr[160];
-							int hlen = snprintf(ok_hdr, sizeof(ok_hdr),
-							                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
-							                    blen);
-							send_all(client_fd, ok_hdr, hlen);
-							send_all(client_fd, ok_body, blen);
-							k_msleep(200);
-							close(client_fd);
-
-							k_mutex_lock(&sdcard_fs_mutex, K_FOREVER);
-							if (g_csv_file_is_open) {
-								fs_sync(&g_csv_file);
-							}
-							k_mutex_unlock(&sdcard_fs_mutex);
-							sys_reboot(SYS_REBOOT_COLD);
-						} else {
-							printk("[OTA] Failed (rc=%d, rx=%d/%d)\n", ota_rc, total_rx, content_len);
-							char err_body[96];
-							int eblen = snprintf(err_body, sizeof(err_body),
-							                     "OTA write failed (rc=%d, rx=%d/%d)\n",
-							                     ota_rc, total_rx, content_len);
-							char err_hdr[128];
-							int ehlen = snprintf(err_hdr, sizeof(err_hdr),
-							                     "HTTP/1.1 500 Internal Server Error\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
-							                     eblen);
-							send_all(client_fd, err_hdr, ehlen);
-							send_all(client_fd, err_body, eblen);
-							close(client_fd);
-						}
-						continue;
-					} else if (strncmp(rx_buf, "POST ", 5) == 0) {
+					if (strncmp(rx_buf, "POST ", 5) == 0) {
 						int64_t rx_deadline = k_uptime_get() + 200;
 						while (rlen < (int)sizeof(rx_buf) - 1) {
 							char *hdr_end = strstr(rx_buf, "\r\n\r\n");
@@ -3034,24 +2762,17 @@ static void wifi_http_thread_fn(void *p1, void *p2, void *p3)
 					                  "Cache-Control: no-cache\r\n"
 					                  "Connection: keep-alive\r\n"
 					                  "Access-Control-Allow-Origin: *\r\n\r\n";
-					if (send_all(client_fd, hdr, strlen(hdr)) < 0) {
-						close(client_fd);
-						continue;
-					}
+					send_all(client_fd, hdr, strlen(hdr));
 
 					int slot = -1;
 					for (int i = 0; i < MAX_SSE_CLIENTS; i++) {
-						if (sse_clients[i].fd < 0) {
-							slot = i;
-							break;
-						}
+						if (sse_clients[i].fd < 0) { slot = i; break; }
 					}
-						if (slot >= 0) {
+					if (slot >= 0) {
 						int one = 1;
 						zsock_setsockopt(client_fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
 						sse_clients[slot].fd = client_fd;
 						sse_clients[slot].last_sent_id = 0;
-						sse_clients[slot].last_cal_rev = 0;
 					} else {
 						close(client_fd);
 					}
@@ -3286,39 +3007,94 @@ static void wifi_http_thread_fn(void *p1, void *p2, void *p3)
 					send_all(client_fd, res, strlen(res));
 					close(client_fd);
 				} else if (strncmp(rx_buf, "GET /api/cal_start", 18) == 0) {
-					if (strstr(rx_buf, "type=water")) {
-						g_water_cal_requested = true;
-					} else {
-						g_air_cal_requested = true;
-					}
+					g_air_cal_requested = true;
 					const char *res = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"status\":\"started\"}";
 					send_all(client_fd, res, strlen(res));
 					close(client_fd);
 				} else if (strncmp(rx_buf, "GET /api/cal_data", 17) == 0) {
-					static char cal_json[3072];
+					static char cal_json[2048];
 					int pos = snprintf(cal_json, sizeof(cal_json),
-						"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n");
-					pos += build_cal_json(cal_json + pos, sizeof(cal_json) - pos);
-					send_all(client_fd, cal_json, pos);
+						"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n"
+						"{\"valid\":%s,\"active\":%s,\"step\":%u,\"max_rpm_103_ceil\":%u,"
+						"\"cl\":{\"enabled\":%u,\"target_max_pct\":%u,\"lower_clip_pct\":%u,\"start_pwm_pct\":%u,"
+						"\"check_up_sec\":%u,\"check_down_sec\":%u,\"gain_up_pct\":%u,\"gain_down_pct\":%u,"
+						"\"up_thresh_pct\":%d,\"dn_thresh_pct\":%d,\"cal_rpm_shift_pct\":%d,\"cal_pwr_shift_pct\":%d,\"rpm_drop_pct\":%u},"
+						"\"points\":[",
+						g_air_cal.valid ? "true" : "false",
+						g_air_cal_active ? "true" : "false",
+						g_air_cal_step_idx, g_air_cal.max_rpm_103_ceil,
+						g_closed_loop_cfg.enabled, g_closed_loop_cfg.target_max_pct,
+						g_closed_loop_cfg.lower_clip_pct, g_closed_loop_cfg.start_pwm_pct,
+						g_closed_loop_cfg.check_up_sec, g_closed_loop_cfg.check_down_sec,
+						g_closed_loop_cfg.gain_up_pct, g_closed_loop_cfg.gain_down_pct,
+						g_closed_loop_cfg.up_thresh_pct, g_closed_loop_cfg.dn_thresh_pct,
+						g_closed_loop_cfg.cal_rpm_shift_pct, g_closed_loop_cfg.cal_pwr_shift_pct, g_closed_loop_cfg.rpm_drop_pct);
+					for (int i = 0; i < AIR_CAL_POINTS && pos < (int)sizeof(cal_json) - 96; i++) {
+						pos += snprintf(cal_json + pos, sizeof(cal_json) - pos,
+							"%s{\"pwm\":%u,\"rup\":%u,\"pup\":%u,\"rdn\":%u,\"pdn\":%u}",
+							(i > 0) ? "," : "",
+							g_air_cal.pts[i].pwm_pct,
+							g_air_cal.pts[i].rpm_up, g_air_cal.pts[i].power_up,
+							g_air_cal.pts[i].rpm_down, g_air_cal.pts[i].power_down);
+					}
+					snprintf(cal_json + pos, sizeof(cal_json) - pos, "]}");
+					send_all(client_fd, cal_json, strlen(cal_json));
 					close(client_fd);
 				} else if (strncmp(rx_buf, "GET /api/closed_loop", 20) == 0) {
-					g_closed_loop_cfg.start_pwm_pct = (uint8_t)get_query_param_int(rx_buf, "start_pwm_pct", g_closed_loop_cfg.start_pwm_pct);
+					g_closed_loop_cfg.enabled = (uint8_t)get_query_param_int(rx_buf, "enabled", g_closed_loop_cfg.enabled);
+					g_closed_loop_cfg.target_max_pct = (uint8_t)get_query_param_int(rx_buf, "target_max_pct", g_closed_loop_cfg.target_max_pct);
 					g_closed_loop_cfg.lower_clip_pct = (uint8_t)get_query_param_int(rx_buf, "lower_clip_pct", g_closed_loop_cfg.lower_clip_pct);
-					g_closed_loop_cfg.check_sec = (uint8_t)get_query_param_int(rx_buf, "check_sec", g_closed_loop_cfg.check_sec);
+					g_closed_loop_cfg.start_pwm_pct = (uint8_t)get_query_param_int(rx_buf, "start_pwm_pct", g_closed_loop_cfg.start_pwm_pct);
+					g_closed_loop_cfg.check_up_sec = (uint8_t)get_query_param_int(rx_buf, "check_up_sec", g_closed_loop_cfg.check_up_sec);
+					g_closed_loop_cfg.check_down_sec = (uint8_t)get_query_param_int(rx_buf, "check_down_sec", g_closed_loop_cfg.check_down_sec);
+					g_closed_loop_cfg.gain_up_pct = (uint8_t)get_query_param_int(rx_buf, "gain_up_pct", g_closed_loop_cfg.gain_up_pct);
 					g_closed_loop_cfg.gain_down_pct = (uint8_t)get_query_param_int(rx_buf, "gain_down_pct", g_closed_loop_cfg.gain_down_pct);
+					g_closed_loop_cfg.up_thresh_pct = (int16_t)get_query_param_int(rx_buf, "up_thresh_pct", g_closed_loop_cfg.up_thresh_pct);
 					g_closed_loop_cfg.dn_thresh_pct = (int16_t)get_query_param_int(rx_buf, "dn_thresh_pct", g_closed_loop_cfg.dn_thresh_pct);
 					g_closed_loop_cfg.cal_rpm_shift_pct = (int8_t)get_query_param_int(rx_buf, "cal_rpm_shift_pct", g_closed_loop_cfg.cal_rpm_shift_pct);
 					g_closed_loop_cfg.cal_pwr_shift_pct = (int8_t)get_query_param_int(rx_buf, "cal_pwr_shift_pct", g_closed_loop_cfg.cal_pwr_shift_pct);
 					g_closed_loop_cfg.rpm_drop_pct = (uint8_t)get_query_param_int(rx_buf, "rpm_drop_pct", g_closed_loop_cfg.rpm_drop_pct);
-					g_closed_loop_cfg.dead_detect_sec = (uint8_t)get_query_param_int(rx_buf, "dead_detect_sec", g_closed_loop_cfg.dead_detect_sec);
-					g_closed_loop_cfg.stage_total_sec = (uint16_t)get_query_param_int(rx_buf, "stage_total_sec", g_closed_loop_cfg.stage_total_sec);
-					g_closed_loop_cfg.cutoff_sec = (uint16_t)get_query_param_int(rx_buf, "cutoff_sec", g_closed_loop_cfg.cutoff_sec);
-					if (g_closed_loop_cfg.stage_total_sec < (uint16_t)g_closed_loop_cfg.cutoff_sec + (uint16_t)g_closed_loop_cfg.dead_detect_sec) {
-						g_closed_loop_cfg.stage_total_sec = (uint16_t)g_closed_loop_cfg.cutoff_sec + (uint16_t)g_closed_loop_cfg.dead_detect_sec;
-					}
-					g_cal_rev++;
 					const char *res = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"status\":\"ok\"}";
 					send_all(client_fd, res, strlen(res));
+					close(client_fd);
+				} else if (strncmp(rx_buf, "POST /api/throttle/config", 25) == 0 ||
+				           strncmp(rx_buf, "GET /api/throttle/config", 24) == 0) {
+					k_spinlock_key_t pkey = k_spin_lock(&profile_spinlock);
+					if (strstr(rx_buf, "enabled=") || strstr(rx_buf, "max_drop=")) {
+						int en = get_query_param_int(rx_buf, "enabled", g_throttle_cfg.enabled);
+						int md = get_query_param_int(rx_buf, "max_drop", g_throttle_cfg.max_drop_pct);
+						int sl = get_query_param_int(rx_buf, "slope", g_throttle_cfg.slope_pct_per_sec);
+						int rr = get_query_param_int(rx_buf, "rpm_rise", g_throttle_cfg.rpm_rise_pct);
+						int cd = get_query_param_int(rx_buf, "curr_drop", g_throttle_cfg.curr_drop_pct);
+						int co = get_query_param_int(rx_buf, "cooldown", g_throttle_cfg.cooldown_sec);
+
+						if (md < 0) md = 0; else if (md > 100) md = 100;
+						if (sl < 1) sl = 1; else if (sl > 100) sl = 100;
+						if (rr < 1) rr = 1; else if (rr > 200) rr = 200;
+						if (cd < 1) cd = 1; else if (cd > 100) cd = 100;
+						if (co < 1) co = 1; else if (co > 120) co = 120;
+
+						g_throttle_cfg.enabled = en ? 1 : 0;
+						g_throttle_cfg.max_drop_pct = (uint8_t)md;
+						g_throttle_cfg.slope_pct_per_sec = (uint8_t)sl;
+						g_throttle_cfg.rpm_rise_pct = (uint8_t)rr;
+						g_throttle_cfg.curr_drop_pct = (uint8_t)cd;
+						g_throttle_cfg.cooldown_sec = (uint8_t)co;
+						g_throttle_log_pending = true;
+					}
+					pwm_throttle_ctrl_t tc = g_throttle_cfg;
+					k_spin_unlock(&profile_spinlock, pkey);
+
+					char body[160];
+					int blen = snprintf(body, sizeof(body),
+					                    "{\"enabled\":%u,\"max_drop\":%u,\"slope\":%u,\"rpm_rise\":%u,\"curr_drop\":%u,\"cooldown\":%u}\r\n",
+					                    tc.enabled, tc.max_drop_pct, tc.slope_pct_per_sec,
+					                    tc.rpm_rise_pct, tc.curr_drop_pct, tc.cooldown_sec);
+					char hdr[160];
+					int hlen = snprintf(hdr, sizeof(hdr),
+					                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: %d\r\nConnection: close\r\n\r\n", blen);
+					send_all(client_fd, hdr, hlen);
+					send_all(client_fd, body, blen);
 					close(client_fd);
 				} else if (strncmp(rx_buf, "POST /api/reboot", 16) == 0 ||
 				           strncmp(rx_buf, "POST /api/reset", 15) == 0 ||
@@ -3370,14 +3146,16 @@ static void wifi_http_thread_fn(void *p1, void *p2, void *p3)
 				int cfd = sse_clients[c_idx].fd;
 				if (cfd < 0) continue;
 
-				if (pfd[k].revents & (ZSOCK_POLLERR | ZSOCK_POLLHUP | ZSOCK_POLLNVAL)) {
-					close_sse_slot(c_idx);
+				if (pfd[k].revents & (ZSOCK_POLLERR | ZSOCK_POLLHUP)) {
+					close(cfd);
+					sse_clients[c_idx].fd = -1;
 				} else if (pfd[k].revents & ZSOCK_POLLIN) {
 					char dummy[16];
 					int r = recv(cfd, dummy, sizeof(dummy), ZSOCK_MSG_DONTWAIT);
 					if (r <= 0) {
 						if (r == 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) {
-							close_sse_slot(c_idx);
+							close(cfd);
+							sse_clients[c_idx].fd = -1;
 						}
 					}
 				}
@@ -3404,9 +3182,11 @@ static void wifi_http_thread_fn(void *p1, void *p2, void *p3)
 
 			char sse_data[420];
 			int sse_len = snprintf(sse_data, sizeof(sse_data),
-			                       "data: {\"id\":%u,\"rpm\":%u,\"pwm\":%u,\"stage\":%u,\"prof_sec\":%u,\"prof_tot\":%u,\"temp\":%d.%d,\"volt\":%u.%02u,\"curr\":%d,\"uptime\":%lld,\"time\":\"%s\",\"clients\":%d,\"ntp\":%s,\"cl_ok\":%d,\"cl_pwr\":%u,\"cl_bpwr\":%u,\"cl_rpm\":%u,\"cl_brpm\":%u,\"cl_dp\":%d,\"cl_dr\":%d}\n\n",
+			                       "data: {\"id\":%u,\"rpm\":%u,\"pwm\":%u,\"stage\":%u,\"prof_sec\":%u,\"prof_tot\":%u,\"throt\":%u,\"throt_drop\":%u,\"throt_brpm\":%u,\"throt_bma\":%d,\"temp\":%d.%d,\"volt\":%u.%02u,\"curr\":%d,\"uptime\":%lld,\"time\":\"%s\",\"clients\":%d,\"ntp\":%s,\"cl_ok\":%d,\"cl_pwr\":%u,\"cl_bpwr\":%u,\"cl_rpm\":%u,\"cl_brpm\":%u,\"cl_dp\":%d,\"cl_dr\":%d}\n\n",
 			                       cur.sample_id, cur.motor_rpm, cur.pwm_pct, cur.profile_stage,
 			                       cur.profile_elapsed_sec, cur.profile_total_sec,
+			                       cur.throttle_active, cur.throttle_drop_pct,
+			                       cur.throttle_base_rpm, cur.throttle_base_ma,
 			                       cur.temp_mc / 1000, abs(cur.temp_mc % 1000) / 100,
 			                       cur.bus_mv / 1000, (cur.bus_mv % 1000) / 10,
 			                       cur.current_ma, (long long)cur.uptime_ms, cur.iso_time,
@@ -3418,67 +3198,10 @@ static void wifi_http_thread_fn(void *p1, void *p2, void *p3)
 				if (sse_clients[i].fd >= 0 && sse_clients[i].last_sent_id != cur.sample_id) {
 					int r = send_sse_frame(sse_clients[i].fd, sse_data, sse_len);
 					if (r < 0) {
-						close_sse_slot(i);
-					} else if (r == 0) {
-						sse_clients[i].fail_cnt++;
-						if (sse_clients[i].fail_cnt >= 10U) {
-							close_sse_slot(i);
-						}
-					} else {
-						sse_clients[i].fail_cnt = 0;
-						sse_clients[i].last_sent_id = cur.sample_id;
-					}
-				}
-			}
-		}
-
-		uint32_t cal_rev = g_cal_rev;
-		bool need_cal = false;
-		for (int i = 0; i < MAX_SSE_CLIENTS; i++) {
-			if (sse_clients[i].fd >= 0 && sse_clients[i].last_cal_rev != cal_rev) {
-				need_cal = true;
-				break;
-			}
-		}
-		if (need_cal) {
-			static char cal_sse[1536];
-			int pos = snprintf(cal_sse, sizeof(cal_sse), "event: cal\ndata: ");
-			pos += build_cal_json(cal_sse + pos, sizeof(cal_sse) - pos - 4);
-			pos += snprintf(cal_sse + pos, sizeof(cal_sse) - pos, "\n\n");
-			for (int i = 0; i < MAX_SSE_CLIENTS; i++) {
-				if (sse_clients[i].fd >= 0 && sse_clients[i].last_cal_rev != cal_rev) {
-					int r = send_all(sse_clients[i].fd, cal_sse, pos);
-					if (r < 0) {
 						close(sse_clients[i].fd);
 						sse_clients[i].fd = -1;
 					} else if (r > 0) {
 						sse_clients[i].last_sent_id = cur.sample_id;
-					}
-				}
-			}
-		}
-
-		uint32_t cal_rev = g_cal_rev;
-		bool need_cal = false;
-		for (int i = 0; i < MAX_SSE_CLIENTS; i++) {
-			if (sse_clients[i].fd >= 0 && sse_clients[i].last_cal_rev != cal_rev) {
-				need_cal = true;
-				break;
-			}
-		}
-		if (need_cal) {
-			static char cal_sse[1536];
-			int pos = snprintf(cal_sse, sizeof(cal_sse), "event: cal\ndata: ");
-			pos += build_cal_json(cal_sse + pos, sizeof(cal_sse) - pos - 4);
-			pos += snprintf(cal_sse + pos, sizeof(cal_sse) - pos, "\n\n");
-			for (int i = 0; i < MAX_SSE_CLIENTS; i++) {
-				if (sse_clients[i].fd >= 0 && sse_clients[i].last_cal_rev != cal_rev) {
-					int r = send_all(sse_clients[i].fd, cal_sse, pos);
-					if (r < 0) {
-						close(sse_clients[i].fd);
-						sse_clients[i].fd = -1;
-					} else {
-						sse_clients[i].last_cal_rev = cal_rev;
 					}
 				}
 			}
@@ -3675,11 +3398,6 @@ int main(void)
 	printk("Waveshare ESP32-C6-LCD-1.47 Unified Real-Time Motor Engine\n");
 	printk("Target: esp32c6_lcd_1_47/esp32c6/hpcore (RISC-V 160MHz)\n");
 	printk("=================================================================\n");
-
-	if (!boot_is_img_confirmed()) {
-		int rc = boot_write_img_confirmed();
-		printk("[OTA] Confirmed running MCUboot image (rc=%d)\n", rc);
-	}
 
 	const struct device *const timer_dev = DEVICE_DT_GET(TIMER_NODE);
 	if (!timer_dev || !device_is_ready(timer_dev)) {

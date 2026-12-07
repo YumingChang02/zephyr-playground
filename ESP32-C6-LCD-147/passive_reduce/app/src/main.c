@@ -245,10 +245,31 @@ typedef struct {
 	int fd;
 	uint32_t last_sent_id;
 	uint32_t last_cal_rev;
+	uint32_t fail_cnt;
+	uint32_t connect_seq;
 } sse_client_t;
 
 static volatile uint32_t g_cal_rev = 1;
 static sse_client_t sse_clients[MAX_SSE_CLIENTS];
+
+static void close_sse_slot(int idx)
+{
+	if (idx >= 0 && idx < MAX_SSE_CLIENTS && sse_clients[idx].fd >= 0) {
+		close(sse_clients[idx].fd);
+		sse_clients[idx].fd = -1;
+		sse_clients[idx].last_sent_id = 0;
+		sse_clients[idx].last_cal_rev = 0;
+		sse_clients[idx].fail_cnt = 0;
+		sse_clients[idx].connect_seq = 0;
+	}
+}
+
+static void close_all_sse_clients(void)
+{
+	for (int i = 0; i < MAX_SSE_CLIENTS; i++) {
+		close_sse_slot(i);
+	}
+}
 
 static int build_cal_json(char *buf, size_t max_len)
 {
@@ -3426,32 +3447,6 @@ static void wifi_http_thread_fn(void *p1, void *p2, void *p3)
 						}
 					} else {
 						sse_clients[i].fail_cnt = 0;
-						sse_clients[i].last_sent_id = cur.sample_id;
-					}
-				}
-			}
-		}
-
-		uint32_t cal_rev = g_cal_rev;
-		bool need_cal = false;
-		for (int i = 0; i < MAX_SSE_CLIENTS; i++) {
-			if (sse_clients[i].fd >= 0 && sse_clients[i].last_cal_rev != cal_rev) {
-				need_cal = true;
-				break;
-			}
-		}
-		if (need_cal) {
-			static char cal_sse[1536];
-			int pos = snprintf(cal_sse, sizeof(cal_sse), "event: cal\ndata: ");
-			pos += build_cal_json(cal_sse + pos, sizeof(cal_sse) - pos - 4);
-			pos += snprintf(cal_sse + pos, sizeof(cal_sse) - pos, "\n\n");
-			for (int i = 0; i < MAX_SSE_CLIENTS; i++) {
-				if (sse_clients[i].fd >= 0 && sse_clients[i].last_cal_rev != cal_rev) {
-					int r = send_all(sse_clients[i].fd, cal_sse, pos);
-					if (r < 0) {
-						close(sse_clients[i].fd);
-						sse_clients[i].fd = -1;
-					} else if (r > 0) {
 						sse_clients[i].last_sent_id = cur.sample_id;
 					}
 				}
