@@ -243,8 +243,48 @@ static char wifi_ip_addr[16] = "0.0.0.0";
 typedef struct {
 	int fd;
 	uint32_t last_sent_id;
+	uint32_t last_cal_rev;
 } sse_client_t;
+
+static volatile uint32_t g_cal_rev = 1;
 static sse_client_t sse_clients[MAX_SSE_CLIENTS];
+
+static int build_cal_json(char *buf, size_t max_len)
+{
+	uint32_t cal_start = (g_closed_loop_cfg.start_pwm_pct / AIR_CAL_STEP_PCT) * AIR_CAL_STEP_PCT;
+	if (cal_start > 100U) cal_start = 100U;
+	if (cal_start < AIR_CAL_MIN_PCT) cal_start = AIR_CAL_MIN_PCT;
+	uint32_t total_steps = ((cal_start - AIR_CAL_MIN_PCT) / AIR_CAL_STEP_PCT) + 1U;
+
+	int pos = snprintf(buf, max_len,
+		"{\"valid\":%s,\"active\":%s,\"water_valid\":%s,\"water_active\":%s,"
+		"\"step\":%u,\"total_steps\":%u,\"max_rpm_103_ceil\":%u,"
+		"\"cl\":{\"start_pwm_pct\":%u,\"lower_clip_pct\":%u,\"check_sec\":%u,"
+		"\"gain_down_pct\":%u,\"dn_thresh_pct\":%d,\"cal_rpm_shift_pct\":%d,"
+		"\"cal_pwr_shift_pct\":%d,\"rpm_drop_pct\":%u,\"dead_detect_sec\":%u,\"stage_total_sec\":%u,\"cutoff_sec\":%u},"
+		"\"points\":[",
+		g_air_cal.valid ? "true" : "false",
+		g_air_cal_active ? "true" : "false",
+		g_water_cal.valid ? "true" : "false",
+		g_water_cal_active ? "true" : "false",
+		g_cal_step_idx, total_steps, g_air_cal.max_rpm_103_ceil,
+		g_closed_loop_cfg.start_pwm_pct, g_closed_loop_cfg.lower_clip_pct,
+		g_closed_loop_cfg.check_sec, g_closed_loop_cfg.gain_down_pct,
+		g_closed_loop_cfg.dn_thresh_pct, g_closed_loop_cfg.cal_rpm_shift_pct,
+		g_closed_loop_cfg.cal_pwr_shift_pct, g_closed_loop_cfg.rpm_drop_pct,
+		g_closed_loop_cfg.dead_detect_sec,
+		g_closed_loop_cfg.stage_total_sec, g_closed_loop_cfg.cutoff_sec);
+	for (int i = 0; i < AIR_CAL_POINTS && pos < (int)max_len - 128; i++) {
+		pos += snprintf(buf + pos, max_len - pos,
+			"%s{\"pwm\":%u,\"rpm\":%u,\"pwr\":%u,\"wrpm\":%u,\"wpwr\":%u}",
+			(i > 0) ? "," : "",
+			g_air_cal.pts[i].pwm_pct,
+			g_air_cal.pts[i].rpm, g_air_cal.pts[i].power,
+			g_water_cal.pts[i].rpm, g_water_cal.pts[i].power);
+	}
+	pos += snprintf(buf + pos, max_len - pos, "]}");
+	return pos;
+}
 
 /* Background CSV Download State */
 static K_SEM_DEFINE(download_start_sem, 0, 1);
@@ -532,6 +572,7 @@ static void motor_speed_thread_fn(void *p1, void *p2, void *p3)
 				target_cal->pts[point_idx].pwm_pct = (uint8_t)cal_pwm;
 				target_cal->pts[point_idx].rpm = (uint16_t)avg_rpm;
 				target_cal->pts[point_idx].power = avg_pwr;
+				g_cal_rev++;
 
 				printk("[Thread 1] %s Cal [%u/%u] PWM=%u%% AvgRPM=%u AvgPower=%umW (%u samples)\n",
 				       s_cal_is_water ? "Water" : "Air",
@@ -554,6 +595,7 @@ static void motor_speed_thread_fn(void *p1, void *p2, void *p3)
 					}
 					target_cal->valid = true;
 					air_cal_compute_max_rpm(target_cal);
+					g_cal_rev++;
 					if (s_cal_is_water) {
 						cal_save_sd("/SD:/water_cal.csv", target_cal);
 						g_water_cal_active = false;
@@ -2257,8 +2299,7 @@ static const char INDEX_HTML[] =
 "ctx.fillStyle='#e53935';ctx.fillText('--- Decrease Thresh',px(82),18);"
 "if(typeof pts!=='undefined'&&window.lastLive){const lp=window.lastLive;ctx.fillStyle='#66bb6a';ctx.beginPath();ctx.arc(px(lp.pwm),pyR(lp.rpm),5,0,Math.PI*2);ctx.fill();ctx.fillStyle='#ef5350';ctx.beginPath();ctx.arc(px(lp.pwm),pyP(lp.pwr),5,0,Math.PI*2);ctx.fill();}"
 "}"
-"function pollCal(){"
-"fetch('/api/cal_data').then(r=>r.json()).then(d=>{"
+"function applyCalData(d){"
 "calData=d;"
 "const st=document.getElementById('cal-stat');"
 "const cb=document.getElementById('cl-badge');"
@@ -2286,9 +2327,10 @@ static const char INDEX_HTML[] =
 "}"
 "drawCalChart();"
 "drawStageTimeline();"
-"}).catch(()=>{});"
 "}"
-"pollCal();setInterval(pollCal,2000);"
+"function pollCal(){fetch('/api/cal_data').then(r=>r.json()).then(applyCalData).catch(()=>{});}"
+"if(typeof evt!=='undefined')evt.addEventListener('cal',e=>{try{applyCalData(JSON.parse(e.data));}catch(err){}});"
+"pollCal();"
 "</script></body></html>";
 
 static int get_query_param_int(const char *req, const char *param, int default_val)
@@ -2817,8 +2859,15 @@ static void wifi_http_thread_fn(void *p1, void *p2, void *p3)
 							int rem = content_len - total_rx;
 							int want = (rem > (int)sizeof(ota_chunk)) ? (int)sizeof(ota_chunk) : rem;
 							int n = recv(client_fd, ota_chunk, (size_t)want, 0);
-							if (n <= 0) {
-								ota_rc = -EIO;
+							if (n < 0) {
+								if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+									continue;
+								}
+								ota_rc = -errno;
+								break;
+							}
+							if (n == 0) {
+								ota_rc = -ECONNRESET;
 								break;
 							}
 							ota_rc = flash_img_buffered_write(&ota_ctx, ota_chunk, (size_t)n, false);
@@ -2855,8 +2904,16 @@ static void wifi_http_thread_fn(void *p1, void *p2, void *p3)
 							sys_reboot(SYS_REBOOT_COLD);
 						} else {
 							printk("[OTA] Failed (rc=%d, rx=%d/%d)\n", ota_rc, total_rx, content_len);
-							const char *err = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 17\r\nConnection: close\r\n\r\nOTA write failed\n";
-							send_all(client_fd, err, strlen(err));
+							char err_body[96];
+							int eblen = snprintf(err_body, sizeof(err_body),
+							                     "OTA write failed (rc=%d, rx=%d/%d)\n",
+							                     ota_rc, total_rx, content_len);
+							char err_hdr[128];
+							int ehlen = snprintf(err_hdr, sizeof(err_hdr),
+							                     "HTTP/1.1 500 Internal Server Error\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
+							                     eblen);
+							send_all(client_fd, err_hdr, ehlen);
+							send_all(client_fd, err_body, eblen);
 							close(client_fd);
 						}
 						continue;
@@ -2904,11 +2961,12 @@ static void wifi_http_thread_fn(void *p1, void *p2, void *p3)
 					for (int i = 0; i < MAX_SSE_CLIENTS; i++) {
 						if (sse_clients[i].fd < 0) { slot = i; break; }
 					}
-					if (slot >= 0) {
+						if (slot >= 0) {
 						int one = 1;
 						zsock_setsockopt(client_fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
 						sse_clients[slot].fd = client_fd;
 						sse_clients[slot].last_sent_id = 0;
+						sse_clients[slot].last_cal_rev = 0;
 					} else {
 						close(client_fd);
 					}
@@ -3153,40 +3211,10 @@ static void wifi_http_thread_fn(void *p1, void *p2, void *p3)
 					close(client_fd);
 				} else if (strncmp(rx_buf, "GET /api/cal_data", 17) == 0) {
 					static char cal_json[3072];
-					uint32_t cal_start = (g_closed_loop_cfg.start_pwm_pct / AIR_CAL_STEP_PCT) * AIR_CAL_STEP_PCT;
-					if (cal_start > 100U) cal_start = 100U;
-					if (cal_start < AIR_CAL_MIN_PCT) cal_start = AIR_CAL_MIN_PCT;
-					uint32_t total_steps = ((cal_start - AIR_CAL_MIN_PCT) / AIR_CAL_STEP_PCT) + 1U;
-
 					int pos = snprintf(cal_json, sizeof(cal_json),
-						"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n"
-						"{\"valid\":%s,\"active\":%s,\"water_valid\":%s,\"water_active\":%s,"
-						"\"step\":%u,\"total_steps\":%u,\"max_rpm_103_ceil\":%u,"
-						"\"cl\":{\"start_pwm_pct\":%u,\"lower_clip_pct\":%u,\"check_sec\":%u,"
-						"\"gain_down_pct\":%u,\"dn_thresh_pct\":%d,\"cal_rpm_shift_pct\":%d,"
-						"\"cal_pwr_shift_pct\":%d,\"rpm_drop_pct\":%u,\"dead_detect_sec\":%u,\"stage_total_sec\":%u,\"cutoff_sec\":%u},"
-						"\"points\":[",
-						g_air_cal.valid ? "true" : "false",
-						g_air_cal_active ? "true" : "false",
-						g_water_cal.valid ? "true" : "false",
-						g_water_cal_active ? "true" : "false",
-						g_cal_step_idx, total_steps, g_air_cal.max_rpm_103_ceil,
-						g_closed_loop_cfg.start_pwm_pct, g_closed_loop_cfg.lower_clip_pct,
-						g_closed_loop_cfg.check_sec, g_closed_loop_cfg.gain_down_pct,
-						g_closed_loop_cfg.dn_thresh_pct, g_closed_loop_cfg.cal_rpm_shift_pct,
-						g_closed_loop_cfg.cal_pwr_shift_pct, g_closed_loop_cfg.rpm_drop_pct,
-						g_closed_loop_cfg.dead_detect_sec,
-						g_closed_loop_cfg.stage_total_sec, g_closed_loop_cfg.cutoff_sec);
-					for (int i = 0; i < AIR_CAL_POINTS && pos < (int)sizeof(cal_json) - 128; i++) {
-						pos += snprintf(cal_json + pos, sizeof(cal_json) - pos,
-							"%s{\"pwm\":%u,\"rpm\":%u,\"pwr\":%u,\"wrpm\":%u,\"wpwr\":%u}",
-							(i > 0) ? "," : "",
-							g_air_cal.pts[i].pwm_pct,
-							g_air_cal.pts[i].rpm, g_air_cal.pts[i].power,
-							g_water_cal.pts[i].rpm, g_water_cal.pts[i].power);
-					}
-					snprintf(cal_json + pos, sizeof(cal_json) - pos, "]}");
-					send_all(client_fd, cal_json, strlen(cal_json));
+						"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n");
+					pos += build_cal_json(cal_json + pos, sizeof(cal_json) - pos);
+					send_all(client_fd, cal_json, pos);
 					close(client_fd);
 				} else if (strncmp(rx_buf, "GET /api/closed_loop", 20) == 0) {
 					g_closed_loop_cfg.start_pwm_pct = (uint8_t)get_query_param_int(rx_buf, "start_pwm_pct", g_closed_loop_cfg.start_pwm_pct);
@@ -3203,6 +3231,7 @@ static void wifi_http_thread_fn(void *p1, void *p2, void *p3)
 					if (g_closed_loop_cfg.stage_total_sec < (uint16_t)g_closed_loop_cfg.cutoff_sec + (uint16_t)g_closed_loop_cfg.dead_detect_sec) {
 						g_closed_loop_cfg.stage_total_sec = (uint16_t)g_closed_loop_cfg.cutoff_sec + (uint16_t)g_closed_loop_cfg.dead_detect_sec;
 					}
+					g_cal_rev++;
 					const char *res = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"status\":\"ok\"}";
 					send_all(client_fd, res, strlen(res));
 					close(client_fd);
@@ -3310,6 +3339,32 @@ static void wifi_http_thread_fn(void *p1, void *p2, void *p3)
 						sse_clients[i].fd = -1;
 					} else if (r > 0) {
 						sse_clients[i].last_sent_id = cur.sample_id;
+					}
+				}
+			}
+		}
+
+		uint32_t cal_rev = g_cal_rev;
+		bool need_cal = false;
+		for (int i = 0; i < MAX_SSE_CLIENTS; i++) {
+			if (sse_clients[i].fd >= 0 && sse_clients[i].last_cal_rev != cal_rev) {
+				need_cal = true;
+				break;
+			}
+		}
+		if (need_cal) {
+			static char cal_sse[1536];
+			int pos = snprintf(cal_sse, sizeof(cal_sse), "event: cal\ndata: ");
+			pos += build_cal_json(cal_sse + pos, sizeof(cal_sse) - pos - 4);
+			pos += snprintf(cal_sse + pos, sizeof(cal_sse) - pos, "\n\n");
+			for (int i = 0; i < MAX_SSE_CLIENTS; i++) {
+				if (sse_clients[i].fd >= 0 && sse_clients[i].last_cal_rev != cal_rev) {
+					int r = send_all(sse_clients[i].fd, cal_sse, pos);
+					if (r < 0) {
+						close(sse_clients[i].fd);
+						sse_clients[i].fd = -1;
+					} else {
+						sse_clients[i].last_cal_rev = cal_rev;
 					}
 				}
 			}
