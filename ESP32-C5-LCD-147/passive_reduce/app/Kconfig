@@ -1,0 +1,119 @@
+# Copyright (c) 2026
+# SPDX-License-Identifier: Apache-2.0
+
+mainmenu "ESP32-C5 Dual-Motor Passive-Reduce Application"
+
+menu "Application Wi-Fi Configuration"
+
+config APP_WIFI_SSID
+	string "Wi-Fi SSID"
+	help
+	  SSID of the Wi-Fi network to connect to.
+
+config APP_WIFI_PSK
+	string "Wi-Fi Password (PSK)"
+	help
+	  WPA2/WPA3 pre-shared key (password) of the Wi-Fi network.
+
+config APP_WIFI_CHANNEL
+	int "Target Wi-Fi Channel (0 for Auto/Scan)"
+	default 0
+	range 0 14
+	help
+	  Target 2.4 GHz Wi-Fi channel (1-14) to connect immediately without
+	  scanning all channels. Set to 0 to scan all channels.
+
+config APP_STATIC_IP
+	string "Static IPv4 Address (Optional)"
+	default ""
+	help
+	  Optional static IPv4 address (e.g. "192.168.1.250").
+	  If empty, DHCPv4 is used automatically.
+
+config APP_STATIC_NETMASK
+	string "Static IPv4 Netmask"
+	default "255.255.255.0"
+	help
+	  Subnet mask for static IPv4 configuration.
+
+config APP_STATIC_GW
+	string "Static IPv4 Gateway"
+	default ""
+	help
+	  Default gateway IPv4 address (e.g. "192.168.1.1").
+
+endmenu
+
+menu "Sensor and Sampling Configuration"
+
+config APP_SAMPLE_RATE_HZ
+	int "Sensor Sampling Rate (Hz)"
+	default 10
+	range 1 10
+	help
+	  Target sampling and update frequency for sensor acquisition and
+	  SSE streaming (1 to 10 Hz).
+
+config APP_MOTOR_PULSES_PER_REV
+	int "Motor FG Pulses Per Revolution"
+	default 6
+	help
+	  Number of FG pulses generated per complete motor shaft revolution.
+
+config APP_MAX_FG_RPM
+	int "Max Motor FG RPM (100% Gauge Scale)"
+	default 5500
+	help
+	  Maximum RPM representing 100% on the web chart.
+
+config APP_MOTOR_KICK_RESET_MS
+	int "Pre-kick 0% PWM reset delay (ms)"
+	default 200
+	range 0 10000
+	help
+	  Duration in milliseconds to hold 0% PWM before applying a spin-up or
+	  stall-recovery kick, allowing the motor ESC to clear any locked-rotor
+	  stall protection latch. Set to 0 to disable the 0% reset delay.
+
+config APP_MOTOR_KICK_PWM_PCT
+	int "Spin-up / stall recovery kick PWM (%)"
+	default 10
+	range 0 100
+	help
+	  Minimum PWM duty cycle percentage applied during spin-up and
+	  stall-recovery kicks until the motor spins.
+
+config APP_DEFAULT_P_HIGH_PCT
+	int "Default High Stage Max PWM (%)"
+	default 80
+	range 0 100
+	help
+	  Default maximum PWM percentage for the high stage (75-85% recommended).
+
+config APP_CAL_WARMUP_MS
+	int "Air Calibration Wait Time Before Recording (ms)"
+	default 6500
+	range 0 30000
+	help
+	  Time in milliseconds to wait at each PWM step during air calibration
+	  before starting to average RPM and power draw.
+
+config APP_CAL_SETTLE_MS
+	int "Air Calibration Settle Time per Step (ms)"
+	default 3500
+	range 500 30000
+	help
+	  Time in milliseconds to wait at each PWM step during air calibration
+	  before recording RPM and power draw.
+
+config APP_OP_SETTLE_MS
+	int "Closed-Loop Operation Settle Time (ms)"
+	default 3500
+	range 200 30000
+	help
+	  Time in milliseconds to wait after a PWM change or stage start before
+	  evaluating closed-loop RPM/power comparisons.
+
+endmenu
+
+source "Kconfig.zephyr"

@@ -1,0 +1,1919 @@
+#include <zephyr/kernel.h>
+#include <zephyr/device.h>
+#include <zephyr/drivers/gpio.h>
+#include <zephyr/drivers/counter.h>
+#include <zephyr/drivers/pwm.h>
+#include <zephyr/drivers/i2c.h>
+#include <zephyr/drivers/display.h>
+#include <zephyr/fs/fs.h>
+#include <zephyr/sys/byteorder.h>
+#include <zephyr/net/net_if.h>
+#include <zephyr/net/net_mgmt.h>
+#include <zephyr/net/wifi_mgmt.h>
+#include <zephyr/net/socket.h>
+#include <zephyr/net/sntp.h>
+#include <zephyr/sys/timeutil.h>
+#include <zephyr/sys/reboot.h>
+#include <zephyr/dfu/mcuboot.h>
+#include <zephyr/dfu/flash_img.h>
+#include <zephyr/storage/flash_map.h>
+#include <zephyr/spinlock.h>
+#include <ff.h>
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <errno.h>
+#include <time.h>
+
+#include "telemetry.h"
+
+/* ========================================================================= */
+/* Firmware Version                                                          */
+/* ========================================================================= */
+#define FW_VERSION "v1.0.0-c5-dual-passive-reduce"
+
+/* ========================================================================= */
+/* Thread Priorities & Stack Sizes (Zephyr Preemptive RTOS)                  */
+/* ========================================================================= */
+#define PRIORITY_MOTOR_SPEED            2   /* Real-time Dual PWM & FG Counter */
+#define PRIORITY_SENSOR                 4   /* Dual INA260 I2C Aggregator */
+#define PRIORITY_DISPLAY                5   /* ST7789 LCD Engine */
+#define PRIORITY_WIFI_HTTP              8   /* Web Server & SSE Streaming */
+#define PRIORITY_SD_LOGGER              9   /* FAT32 File Logger */
+#define PRIORITY_NTP                    11  /* Background Clock Sync */
+
+#define STACK_MOTOR_SPEED               4096
+#define STACK_SENSOR                    3072
+#define STACK_DISPLAY                   4096
+#define STACK_WIFI_HTTP                 10240
+#define STACK_SD_LOGGER                 4096
+#define STACK_NTP                       2048
+
+K_THREAD_STACK_DEFINE(motor_speed_stack, STACK_MOTOR_SPEED);
+K_THREAD_STACK_DEFINE(sensor_stack, STACK_SENSOR);
+K_THREAD_STACK_DEFINE(display_stack, STACK_DISPLAY);
+K_THREAD_STACK_DEFINE(wifi_http_stack, STACK_WIFI_HTTP);
+K_THREAD_STACK_DEFINE(sd_logger_stack, STACK_SD_LOGGER);
+K_THREAD_STACK_DEFINE(ntp_stack, STACK_NTP);
+
+static struct k_thread motor_speed_thread_data;
+static struct k_thread sensor_thread_data;
+static struct k_thread display_thread_data;
+static struct k_thread wifi_http_thread_data;
+static struct k_thread sd_logger_thread_data;
+static struct k_thread ntp_thread_data;
+
+#ifndef CONFIG_APP_TIMEZONE_OFFSET_SEC
+#define CONFIG_APP_TIMEZONE_OFFSET_SEC  (8 * 3600)
+#endif
+#define LCD_BL_PCT                      10
+
+/* ========================================================================= */
+/* Hardware Device Specifications (ESP32-C5 Dual Motor + Dual INA260)        */
+/* ========================================================================= */
+static const struct pwm_dt_spec pwm_motors[NUM_MOTORS] = {
+	PWM_DT_SPEC_GET(DT_ALIAS(motor1_pwm)),
+	PWM_DT_SPEC_GET(DT_ALIAS(motor2_pwm)),
+};
+
+static const struct gpio_dt_spec fg_specs[NUM_MOTORS] = {
+	GPIO_DT_SPEC_GET(DT_ALIAS(fg1_pin), gpios),
+	GPIO_DT_SPEC_GET(DT_ALIAS(fg2_pin), gpios),
+};
+
+#define INA260_ADDR_1 0x41 /* U7: A1=GND, A0=3V3 */
+#define INA260_ADDR_2 0x44 /* U6: A1=3V3, A0=GND */
+static const uint16_t ina260_addrs[NUM_MOTORS] = { INA260_ADDR_1, INA260_ADDR_2 };
+
+static const struct device *const i2c0_dev = DEVICE_DT_GET(DT_NODELABEL(i2c0));
+static const struct device *const app_timer = DEVICE_DT_GET(DT_ALIAS(app_timer));
+static const struct device *const display_dev = DEVICE_DT_GET(DT_CHOSEN(zephyr_display));
+static const struct pwm_dt_spec pwm_lcd_bl = PWM_DT_SPEC_GET(DT_ALIAS(lcd_bl_pwm));
+static const struct gpio_dt_spec rgb_spec = GPIO_DT_SPEC_GET(DT_ALIAS(rgb_led), gpios);
+
+#define INA260_REG_CONFIG   0x00
+#define INA260_REG_CURRENT  0x01
+#define INA260_REG_BUS_VOLT 0x02
+#define INA260_REG_POWER    0x03
+
+/* ========================================================================= */
+/* Inter-Thread Synchronization & IPC                                        */
+/* ========================================================================= */
+static K_SEM_DEFINE(timer_tick_sem, 0, 1);
+
+static struct k_spinlock telemetry_spinlock;
+static telemetry_full_t latest_telemetry;
+static bool has_telemetry = false;
+
+static struct k_spinlock pwm_ctrl_spinlock;
+static pwm_profile_ctrl_t g_pwm_ctrl = {
+	.t_low_sec = DEFAULT_PROF_T_LOW,
+	.t_up_sec = DEFAULT_PROF_T_UP,
+	.t_high_sec = DEFAULT_PROF_T_HIGH,
+	.t_drop_sec = DEFAULT_PROF_T_DROP,
+	.p_low_pct = DEFAULT_PROF_P_LOW,
+	.p_high_pct = DEFAULT_PROF_P_HIGH,
+	.action = PWM_ACTION_STOP_PROFILE,
+	.manual_pwm = 0,
+	.motor_mask = 0x03,
+};
+static uint32_t g_pwm_ctrl_seq = 0;
+
+typedef struct {
+	uint32_t motor_rpm[NUM_MOTORS];
+	uint8_t  pwm_pct[NUM_MOTORS];
+	uint8_t  profile_stage;
+	uint16_t profile_elapsed_sec;
+	uint16_t profile_total_sec;
+} motor_state_t;
+
+static struct k_spinlock motor_state_lock;
+static motor_state_t g_motor_state;
+
+typedef struct {
+	uint32_t bus_mv;
+	int32_t  current_ma;
+	uint32_t power_mw;
+	bool     ok;
+} ina_reading_t;
+
+static struct k_spinlock ina_lock;
+static ina_reading_t g_ina_latest[NUM_MOTORS];
+
+/* ========================================================================= */
+/* Calibration & Closed-Loop Passive-Reduce State (Per Motor)                */
+/* ========================================================================= */
+static cal_data_t g_air_cal[NUM_MOTORS];
+static cal_data_t g_water_cal[NUM_MOTORS];
+
+static closed_loop_ctrl_t g_closed_loop_cfg = {
+	.start_pwm_pct     = DEFAULT_CL_START_PWM_PCT,
+	.lower_clip_pct    = DEFAULT_CL_LOWER_CLIP_PCT,
+	.check_sec         = DEFAULT_CL_CHECK_SEC,
+	.gain_down_pct     = DEFAULT_CL_GAIN_DOWN_PCT,
+	.dn_thresh_pct     = DEFAULT_CL_DN_THRESH_PCT,
+	.cal_rpm_shift_pct = DEFAULT_CL_CAL_RPM_SHIFT,
+	.cal_pwr_shift_pct = DEFAULT_CL_CAL_PWR_SHIFT,
+	.rpm_drop_pct      = DEFAULT_CL_RPM_DROP_PCT,
+	.dead_detect_sec   = DEFAULT_CL_DEAD_DETECT_SEC,
+	.stage_total_sec   = DEFAULT_CL_STAGE_TOTAL_SEC,
+	.cutoff_sec        = DEFAULT_CL_CUTOFF_SEC,
+};
+static uint32_t g_cl_cfg_seq = 0;
+
+static volatile uint8_t  g_cal_req = 0; /* 0=none, 1=air, 2=water, 3=stop */
+static volatile uint8_t  g_cal_status = 0; /* 0=idle, 1=air, 2=water */
+static volatile uint8_t  g_cal_progress_pct = 0;
+
+static volatile uint8_t  g_cl_ok[NUM_MOTORS] = {0, 0};
+static volatile uint32_t g_cl_live_pwr_mw[NUM_MOTORS] = {0, 0};
+static volatile uint32_t g_cl_base_pwr_mw[NUM_MOTORS] = {0, 0};
+static volatile uint32_t g_cl_live_rpm[NUM_MOTORS] = {0, 0};
+static volatile uint32_t g_cl_base_rpm[NUM_MOTORS] = {0, 0};
+static volatile int32_t  g_cl_pwr_diff_x10[NUM_MOTORS] = {0, 0};
+static volatile int32_t  g_cl_rpm_diff_x10[NUM_MOTORS] = {0, 0};
+
+/* Wi-Fi & SSE State */
+static volatile bool wifi_connected = false;
+static volatile bool wifi_has_ip = false;
+static char wifi_ip_addr[16] = "0.0.0.0";
+
+#define MAX_SSE_CLIENTS 4
+typedef struct {
+	int      fd;
+	uint32_t last_sent_id;
+	uint32_t last_cal_rev;
+	uint32_t fail_cnt;
+} sse_client_t;
+
+static volatile uint32_t g_cal_rev = 1;
+static sse_client_t sse_clients[MAX_SSE_CLIENTS];
+
+static void close_sse_slot(int idx)
+{
+	if (idx >= 0 && idx < MAX_SSE_CLIENTS && sse_clients[idx].fd >= 0) {
+		zsock_close(sse_clients[idx].fd);
+		sse_clients[idx].fd = -1;
+		sse_clients[idx].last_sent_id = 0;
+		sse_clients[idx].last_cal_rev = 0;
+		sse_clients[idx].fail_cnt = 0;
+	}
+}
+
+static void close_all_sse_clients(void)
+{
+	for (int i = 0; i < MAX_SSE_CLIENTS; i++) {
+		close_sse_slot(i);
+	}
+}
+
+/* NTP Time Sync State */
+static volatile bool ntp_synced = false;
+static int64_t ntp_base_unix_sec = 0;
+static int64_t ntp_base_uptime_ms = 0;
+
+/* OTA Reboot State */
+static volatile bool ota_reboot_pending = false;
+
+/* FG Pulse Counters (ISR-safe) */
+static struct gpio_callback fg_cb_data[NUM_MOTORS];
+static atomic_t fg_pulse_count[NUM_MOTORS] = { ATOMIC_INIT(0), ATOMIC_INIT(0) };
+
+static void fg1_isr_handler(const struct device *dev, struct gpio_callback *cb, uint32_t pins)
+{
+	ARG_UNUSED(dev);
+	ARG_UNUSED(cb);
+	ARG_UNUSED(pins);
+	atomic_inc(&fg_pulse_count[0]);
+}
+
+static void fg2_isr_handler(const struct device *dev, struct gpio_callback *cb, uint32_t pins)
+{
+	ARG_UNUSED(dev);
+	ARG_UNUSED(cb);
+	ARG_UNUSED(pins);
+	atomic_inc(&fg_pulse_count[1]);
+}
+
+/* ========================================================================= */
+/* INA260 I2C Driver Helpers                                                 */
+/* ========================================================================= */
+static int ina260_write_reg(const struct device *i2c, uint16_t addr, uint8_t reg, uint16_t val)
+{
+	uint8_t buf[3] = { reg, (uint8_t)(val >> 8), (uint8_t)(val & 0xFF) };
+	return i2c_write(i2c, buf, sizeof(buf), addr);
+}
+
+static int ina260_read_reg(const struct device *i2c, uint16_t addr, uint8_t reg, uint16_t *val)
+{
+	uint8_t rx[2] = {0};
+	int ret = i2c_write_read(i2c, addr, &reg, 1, rx, sizeof(rx));
+	if (ret == 0) {
+		*val = ((uint16_t)rx[0] << 8) | rx[1];
+	}
+	return ret;
+}
+
+static int ina260_init_dev(const struct device *i2c, uint16_t addr)
+{
+	/* Config: avg=4 (001), vbus_ct=1.1ms (100), ish_ct=1.1ms (100), mode=continuous (111) => 0x6327 */
+	return ina260_write_reg(i2c, addr, INA260_REG_CONFIG, 0x6327);
+}
+
+static int ina260_read_sample(const struct device *i2c, uint16_t addr,
+                              uint32_t *bus_mv, int32_t *current_ma, uint32_t *power_mw)
+{
+	uint16_t raw_i = 0, raw_v = 0, raw_p = 0;
+	int ret;
+
+	ret = ina260_read_reg(i2c, addr, INA260_REG_CURRENT, &raw_i);
+	if (ret != 0) return ret;
+
+	ret = ina260_read_reg(i2c, addr, INA260_REG_BUS_VOLT, &raw_v);
+	if (ret != 0) return ret;
+
+	ret = ina260_read_reg(i2c, addr, INA260_REG_POWER, &raw_p);
+	if (ret != 0) return ret;
+
+	*current_ma = ((int32_t)(int16_t)raw_i * 5) / 4; /* 1.25 mA/LSB */
+	*bus_mv     = ((uint32_t)raw_v * 5U) / 4U;       /* 1.25 mV/LSB */
+	*power_mw   = (uint32_t)raw_p * 10U;             /* 10 mW/LSB */
+	return 0;
+}
+
+/* ========================================================================= */
+/* Calibration JSON Builder                                                  */
+/* ========================================================================= */
+static void lookup_cal_point(const cal_data_t *cal, uint8_t pwm_pct, uint32_t *out_rpm, uint32_t *out_pwr)
+{
+	if (!cal->valid) {
+		*out_rpm = 0;
+		*out_pwr = 0;
+		return;
+	}
+	int idx = ((int)pwm_pct - AIR_CAL_MIN_PCT) / AIR_CAL_STEP_PCT;
+	if (idx < 0) idx = 0;
+	if (idx >= AIR_CAL_POINTS) idx = AIR_CAL_POINTS - 1;
+	*out_rpm = cal->pts[idx].rpm;
+	*out_pwr = cal->pts[idx].power;
+}
+
+static int build_cal_json(char *buf, size_t max_len)
+{
+	int pos = snprintf(buf, max_len, "{\"status\":%u,\"prog\":%u,\"m1\":{\"air\":[",
+	                   g_cal_status, g_cal_progress_pct);
+
+	for (int m = 0; m < NUM_MOTORS; m++) {
+		if (m > 0) {
+			pos += snprintf(buf + pos, max_len - pos, ",\"m2\":{\"air\":[");
+		}
+		if (g_air_cal[m].valid) {
+			for (int i = 0; i < AIR_CAL_POINTS; i++) {
+				pos += snprintf(buf + pos, max_len - pos, "%s{\"p\":%u,\"r\":%u,\"w\":%u}",
+				                (i > 0) ? "," : "",
+				                g_air_cal[m].pts[i].pwm_pct,
+				                g_air_cal[m].pts[i].rpm,
+				                g_air_cal[m].pts[i].power);
+			}
+		}
+		pos += snprintf(buf + pos, max_len - pos, "],\"water\":[");
+		if (g_water_cal[m].valid) {
+			for (int i = 0; i < AIR_CAL_POINTS; i++) {
+				pos += snprintf(buf + pos, max_len - pos, "%s{\"p\":%u,\"r\":%u,\"w\":%u}",
+				                (i > 0) ? "," : "",
+				                g_water_cal[m].pts[i].pwm_pct,
+				                g_water_cal[m].pts[i].rpm,
+				                g_water_cal[m].pts[i].power);
+			}
+		}
+		pos += snprintf(buf + pos, max_len - pos, "]}");
+	}
+
+	pos += snprintf(buf + pos, max_len - pos,
+	                ",\"cl_cfg\":{\"sp\":%u,\"lc\":%u,\"cs\":%u,\"gd\":%u,\"dt\":%d,\"rs\":%d,\"ps\":%d,\"rd\":%u,\"dd\":%u,\"co\":%u,\"st\":%u}}",
+	                g_closed_loop_cfg.start_pwm_pct, g_closed_loop_cfg.lower_clip_pct,
+	                g_closed_loop_cfg.check_sec, g_closed_loop_cfg.gain_down_pct,
+	                g_closed_loop_cfg.dn_thresh_pct, g_closed_loop_cfg.cal_rpm_shift_pct,
+	                g_closed_loop_cfg.cal_pwr_shift_pct, g_closed_loop_cfg.rpm_drop_pct,
+	                g_closed_loop_cfg.dead_detect_sec,
+	                g_closed_loop_cfg.cutoff_sec, g_closed_loop_cfg.stage_total_sec);
+	return pos;
+}
+
+/* ========================================================================= */
+/* Hardware Timer Alarm Callback                                             */
+/* ========================================================================= */
+static struct counter_alarm_cfg alarm_cfg;
+
+static void timer_alarm_callback(const struct device *counter_dev,
+                                 uint8_t chan_id, uint32_t ticks,
+                                 void *user_data)
+{
+	ARG_UNUSED(chan_id);
+	ARG_UNUSED(ticks);
+	ARG_UNUSED(user_data);
+
+	uint32_t freq = counter_get_frequency(counter_dev);
+	uint32_t interval_ticks = freq / CONFIG_APP_SAMPLE_RATE_HZ;
+	alarm_cfg.ticks = interval_ticks;
+	counter_set_channel_alarm(counter_dev, 0, &alarm_cfg);
+
+	k_sem_give(&timer_tick_sem);
+}
+
+/* ========================================================================= */
+/* Time Helper                                                               */
+/* ========================================================================= */
+static void get_formatted_time(char *iso_buf, size_t iso_len, char *date_buf, size_t date_len)
+{
+	if (!ntp_synced) {
+		int64_t up_s = k_uptime_get() / 1000LL;
+		snprintf(iso_buf, iso_len, "UP+%llds", (long long)up_s);
+		snprintf(date_buf, date_len, "1970-01-01");
+		return;
+	}
+
+	int64_t elapsed_ms = k_uptime_get() - ntp_base_uptime_ms;
+	time_t now_sec = (time_t)(ntp_base_unix_sec + (elapsed_ms / 1000LL) + (8 * 3600)); /* UTC+8 */
+	struct tm t;
+	gmtime_r(&now_sec, &t);
+
+	snprintf(iso_buf, iso_len, "%04d-%02d-%02dT%02d:%02d:%02d",
+	         t.tm_year + 1900, t.tm_mon + 1, t.tm_mday,
+	         t.tm_hour, t.tm_min, t.tm_sec);
+	snprintf(date_buf, date_len, "%04d-%02d-%02d",
+	         t.tm_year + 1900, t.tm_mon + 1, t.tm_mday);
+}
+
+/* ========================================================================= */
+/* Thread 1: Real-Time Dual Motor Speed & Passive-Reduce Engine (Priority 2) */
+/* ========================================================================= */
+static void motor_speed_thread_fn(void *p1, void *p2, void *p3)
+{
+	ARG_UNUSED(p1);
+	ARG_UNUSED(p2);
+	ARG_UNUSED(p3);
+
+	printk("[Thread 1: Dual Motor Engine] Started (Priority %d)\n", PRIORITY_MOTOR_SPEED);
+
+	const gpio_callback_handler_t isr_handlers[NUM_MOTORS] = { fg1_isr_handler, fg2_isr_handler };
+	for (int m = 0; m < NUM_MOTORS; m++) {
+		if (!gpio_is_ready_dt(&fg_specs[m])) {
+			printk("[Thread 1] ERROR: FG%d GPIO not ready!\n", m + 1);
+		} else {
+			gpio_pin_configure_dt(&fg_specs[m], GPIO_INPUT);
+			gpio_pin_interrupt_configure_dt(&fg_specs[m], GPIO_INT_EDGE_TO_ACTIVE);
+			gpio_init_callback(&fg_cb_data[m], isr_handlers[m], BIT(fg_specs[m].pin));
+			gpio_add_callback(fg_specs[m].port, &fg_cb_data[m]);
+			printk("[Thread 1] FG%d initialized on GPIO %d\n", m + 1, fg_specs[m].pin);
+		}
+
+		if (!pwm_is_ready_dt(&pwm_motors[m])) {
+			printk("[Thread 1] ERROR: PWM%d device not ready!\n", m + 1);
+		} else {
+			pwm_set_dt(&pwm_motors[m], pwm_motors[m].period, 0);
+			printk("[Thread 1] PWM%d initialized (period %u ns)\n", m + 1, (uint32_t)pwm_motors[m].period);
+		}
+	}
+
+	/* Per-motor runtime state */
+	uint32_t ema_rpm_x10[NUM_MOTORS] = {0, 0};
+	uint8_t  applied_pwm[NUM_MOTORS] = {0, 0};
+	uint8_t  last_hw_pwm[NUM_MOTORS] = {255, 255};
+	bool     kick_active[NUM_MOTORS] = {false, false};
+	int64_t  kick_start_ms[NUM_MOTORS] = {0, 0};
+	bool     kick_reset_active[NUM_MOTORS] = {false, false};
+	int64_t  kick_reset_start_ms[NUM_MOTORS] = {0, 0};
+	uint8_t  last_target_pwm[NUM_MOTORS] = {0, 0};
+
+	/* Shared profile state */
+	pwm_profile_ctrl_t active_prof;
+	{
+		k_spinlock_key_t pk = k_spin_lock(&pwm_ctrl_spinlock);
+		active_prof = g_pwm_ctrl;
+		k_spin_unlock(&pwm_ctrl_spinlock, pk);
+	}
+	uint32_t last_ctrl_seq = 0;
+	uint32_t last_cl_seq = 0;
+	bool     prof_running = false;
+	bool     manual_mode = false;
+	uint8_t  manual_pwm_val = 0;
+	int64_t  prof_start_ms = 0;
+	uint8_t  prof_stage = PROFILE_STAGE_IDLE;
+
+	/* Calibration state */
+	uint8_t  cal_mode = 0;
+	uint8_t  cal_step_idx = 0;
+	int64_t  cal_step_start_ms = 0;
+	uint64_t cal_rpm_sum[NUM_MOTORS] = {0, 0};
+	uint64_t cal_pwr_sum[NUM_MOTORS] = {0, 0};
+	uint32_t cal_samples[NUM_MOTORS] = {0, 0};
+
+	/* Closed-loop passive_reduce state per motor */
+	uint8_t  s_cl_pwm[NUM_MOTORS] = {0, 0};
+	int64_t  s_cl_last_check_ms[NUM_MOTORS] = {0, 0};
+	int64_t  s_cl_settle_until_ms[NUM_MOTORS] = {0, 0};
+	uint32_t s_cl_last_cycle[NUM_MOTORS] = {0xFFFFFFFFU, 0xFFFFFFFFU};
+	bool     s_cl_was_running = false;
+
+	int64_t last_sample_ms = k_uptime_get();
+
+	while (1) {
+		k_sleep(K_MSEC(50));
+		int64_t now_ms = k_uptime_get();
+		int64_t dt_ms = now_ms - last_sample_ms;
+		if (dt_ms <= 0) dt_ms = 50;
+		last_sample_ms = now_ms;
+
+		/* 1. Compute FG RPM for both motors */
+		uint32_t cur_rpm[NUM_MOTORS] = {0, 0};
+		for (int m = 0; m < NUM_MOTORS; m++) {
+			uint32_t pulses = (uint32_t)atomic_set(&fg_pulse_count[m], 0);
+			uint32_t raw_rpm = (uint32_t)(((uint64_t)pulses * 60000ULL) /
+			                              ((uint64_t)dt_ms * CONFIG_APP_MOTOR_PULSES_PER_REV));
+			if (raw_rpm == 0) {
+				ema_rpm_x10[m] = (ema_rpm_x10[m] * 7U) / 10U;
+			} else if (ema_rpm_x10[m] == 0) {
+				ema_rpm_x10[m] = raw_rpm * 10U;
+			} else {
+				ema_rpm_x10[m] = (ema_rpm_x10[m] * 7U + raw_rpm * 30U) / 10U;
+			}
+			cur_rpm[m] = ema_rpm_x10[m] / 10U;
+		}
+
+		/* Snapshot latest INA260 readings */
+		ina_reading_t ina_snap[NUM_MOTORS];
+		{
+			k_spinlock_key_t ik = k_spin_lock(&ina_lock);
+			for (int m = 0; m < NUM_MOTORS; m++) {
+				ina_snap[m] = g_ina_latest[m];
+			}
+			k_spin_unlock(&ina_lock, ik);
+		}
+
+		/* 2. Check incoming PWM control commands */
+		{
+			k_spinlock_key_t pk = k_spin_lock(&pwm_ctrl_spinlock);
+			if (g_pwm_ctrl_seq != last_ctrl_seq) {
+				last_ctrl_seq = g_pwm_ctrl_seq;
+				active_prof = g_pwm_ctrl;
+				if (active_prof.action == PWM_ACTION_START_PROFILE) {
+					cal_mode = 0;
+					g_cal_status = 0;
+					manual_mode = false;
+					prof_running = true;
+					prof_start_ms = now_ms;
+				} else if (active_prof.action == PWM_ACTION_STOP_PROFILE) {
+					prof_running = false;
+					manual_mode = false;
+					prof_stage = PROFILE_STAGE_IDLE;
+				} else if (active_prof.action == PWM_ACTION_MANUAL_PWM) {
+					prof_running = false;
+					manual_mode = true;
+					manual_pwm_val = active_prof.manual_pwm;
+					prof_stage = PROFILE_STAGE_IDLE;
+				}
+			}
+			k_spin_unlock(&pwm_ctrl_spinlock, pk);
+		}
+
+		/* 3. Check calibration requests */
+		uint8_t cal_req = g_cal_req;
+		if (cal_req != 0) {
+			g_cal_req = 0;
+			if (cal_req == 1 || cal_req == 2) {
+				prof_running = false;
+				manual_mode = false;
+				cal_mode = cal_req;
+				g_cal_status = cal_req;
+				g_cal_progress_pct = 0;
+				cal_step_idx = 0;
+				cal_step_start_ms = now_ms;
+				for (int m = 0; m < NUM_MOTORS; m++) {
+					cal_rpm_sum[m] = 0;
+					cal_pwr_sum[m] = 0;
+					cal_samples[m] = 0;
+					if (cal_mode == 1) g_air_cal[m].valid = false;
+					else g_water_cal[m].valid = false;
+				}
+				printk("[Thread 1] %s Calibration Started (dual motor)\n",
+				       (cal_mode == 1) ? "Air" : "Water");
+			} else if (cal_req == 3) {
+				cal_mode = 0;
+				g_cal_status = 0;
+				g_cal_progress_pct = 0;
+			}
+		}
+
+		/* 4. Determine target PWM per motor */
+		uint8_t target_pwm[NUM_MOTORS] = {0, 0};
+		uint16_t prof_elapsed = 0;
+		uint16_t prof_total = g_closed_loop_cfg.stage_total_sec;
+
+		if (cal_mode != 0) {
+			uint32_t cal_start = (g_closed_loop_cfg.start_pwm_pct / AIR_CAL_STEP_PCT) * AIR_CAL_STEP_PCT;
+			if (cal_start > 100U) cal_start = 100U;
+			if (cal_start < AIR_CAL_MIN_PCT) cal_start = AIR_CAL_MIN_PCT;
+			uint32_t total_steps = ((cal_start - AIR_CAL_MIN_PCT) / AIR_CAL_STEP_PCT) + 1U;
+
+			uint8_t step_pwm = (uint8_t)(cal_start - (cal_step_idx * AIR_CAL_STEP_PCT));
+			target_pwm[0] = step_pwm;
+			target_pwm[1] = step_pwm;
+			prof_stage = PROFILE_STAGE_HIGH;
+
+			int64_t step_elapsed = now_ms - cal_step_start_ms;
+			if (step_elapsed >= CONFIG_APP_CAL_WARMUP_MS) {
+				for (int m = 0; m < NUM_MOTORS; m++) {
+					cal_rpm_sum[m] += cur_rpm[m];
+					cal_pwr_sum[m] += ina_snap[m].power_mw;
+					cal_samples[m]++;
+				}
+			}
+
+			if (step_elapsed >= (CONFIG_APP_CAL_WARMUP_MS + CONFIG_APP_CAL_SETTLE_MS)) {
+				int store_idx = (step_pwm - AIR_CAL_MIN_PCT) / AIR_CAL_STEP_PCT;
+				if (store_idx >= 0 && store_idx < AIR_CAL_POINTS) {
+					for (int m = 0; m < NUM_MOTORS; m++) {
+						uint16_t avg_r = (cal_samples[m] > 0) ? (uint16_t)(cal_rpm_sum[m] / cal_samples[m]) : 0;
+						uint32_t avg_w = (cal_samples[m] > 0) ? (uint32_t)(cal_pwr_sum[m] / cal_samples[m]) : 0;
+						cal_data_t *dst = (cal_mode == 1) ? &g_air_cal[m] : &g_water_cal[m];
+						dst->pts[store_idx].pwm_pct = step_pwm;
+						dst->pts[store_idx].rpm = avg_r;
+						dst->pts[store_idx].power = avg_w;
+					}
+				}
+				cal_step_idx++;
+				g_cal_progress_pct = (uint8_t)((cal_step_idx * 100U) / total_steps);
+				if (cal_step_idx >= total_steps) {
+					for (int m = 0; m < NUM_MOTORS; m++) {
+						cal_data_t *dst = (cal_mode == 1) ? &g_air_cal[m] : &g_water_cal[m];
+						for (int k = 0; k < AIR_CAL_POINTS; k++) {
+							if (dst->pts[k].pwm_pct == 0) {
+								dst->pts[k].pwm_pct = (uint8_t)(AIR_CAL_MIN_PCT + k * AIR_CAL_STEP_PCT);
+							}
+						}
+						dst->valid = true;
+						if (cal_mode == 1) {
+							dst->max_rpm_103_ceil = (dst->pts[AIR_CAL_POINTS - 1].rpm * 103U) / 100U;
+						}
+					}
+					printk("[Thread 1] %s Calibration Completed!\n", (cal_mode == 1) ? "Air" : "Water");
+					cal_mode = 0;
+					g_cal_status = 0;
+					g_cal_progress_pct = 100;
+					g_cal_rev++;
+				} else {
+					cal_step_start_ms = now_ms;
+					for (int m = 0; m < NUM_MOTORS; m++) {
+						cal_rpm_sum[m] = 0;
+						cal_pwr_sum[m] = 0;
+						cal_samples[m] = 0;
+					}
+				}
+			}
+		} else if (manual_mode) {
+			for (int m = 0; m < NUM_MOTORS; m++) {
+				if (active_prof.motor_mask & BIT(m)) {
+					target_pwm[m] = manual_pwm_val;
+				}
+			}
+			prof_stage = PROFILE_STAGE_IDLE;
+		} else if (prof_running) {
+			uint16_t cutoff = g_closed_loop_cfg.cutoff_sec;
+			uint16_t stage_tot = g_closed_loop_cfg.stage_total_sec;
+			if (stage_tot < 10U) stage_tot = 10U;
+			prof_total = stage_tot;
+
+			uint32_t total_el = (uint32_t)((now_ms - prof_start_ms) / 1000LL);
+			uint32_t cycle_num = total_el / stage_tot;
+			prof_elapsed = (uint16_t)(total_el % stage_tot);
+			prof_stage = PROFILE_STAGE_HIGH;
+
+			if (!s_cl_was_running) {
+				s_cl_was_running = true;
+				for (int m = 0; m < NUM_MOTORS; m++) {
+					s_cl_pwm[m] = g_closed_loop_cfg.start_pwm_pct;
+					s_cl_last_cycle[m] = cycle_num;
+					s_cl_last_check_ms[m] = now_ms;
+					s_cl_settle_until_ms[m] = now_ms + CONFIG_APP_OP_SETTLE_MS;
+					g_cl_ok[m] = 0;
+				}
+			}
+
+			for (int m = 0; m < NUM_MOTORS; m++) {
+				if (!(active_prof.motor_mask & BIT(m))) {
+					target_pwm[m] = 0;
+					continue;
+				}
+
+				if (cycle_num != s_cl_last_cycle[m]) {
+					s_cl_last_cycle[m] = cycle_num;
+					s_cl_pwm[m] = g_closed_loop_cfg.start_pwm_pct;
+					s_cl_last_check_ms[m] = now_ms;
+					s_cl_settle_until_ms[m] = now_ms + CONFIG_APP_OP_SETTLE_MS;
+					g_cl_ok[m] = 0;
+				}
+
+				if (g_cl_cfg_seq != last_cl_seq) {
+					s_cl_pwm[m] = g_closed_loop_cfg.start_pwm_pct;
+					s_cl_settle_until_ms[m] = now_ms + CONFIG_APP_OP_SETTLE_MS;
+				}
+
+				uint16_t cutoff_at = (uint16_t)g_closed_loop_cfg.dead_detect_sec + cutoff;
+				if (cutoff > 0 && prof_elapsed >= cutoff_at) {
+					target_pwm[m] = 0;
+					g_cl_ok[m] = 0;
+				} else {
+					bool in_dead_time = (prof_elapsed < (uint16_t)g_closed_loop_cfg.dead_detect_sec);
+					if (!in_dead_time && g_air_cal[m].valid && g_water_cal[m].valid &&
+					    now_ms >= s_cl_settle_until_ms[m]) {
+						uint32_t max_ref = g_air_cal[m].pts[AIR_CAL_POINTS - 1].rpm;
+						uint32_t l_clip_rpm = (max_ref * (uint32_t)g_closed_loop_cfg.lower_clip_pct) / 100U;
+						uint32_t step = g_closed_loop_cfg.gain_down_pct;
+						if (step < 1U) step = 1U;
+
+						uint32_t air_rpm = 0, air_pwr = 0, wat_rpm = 0, wat_pwr = 0;
+						lookup_cal_point(&g_air_cal[m], s_cl_pwm[m], &air_rpm, &air_pwr);
+						lookup_cal_point(&g_water_cal[m], s_cl_pwm[m], &wat_rpm, &wat_pwr);
+
+						uint32_t base_rpm = (uint32_t)(((int64_t)wat_rpm * (100 + g_closed_loop_cfg.cal_rpm_shift_pct)) / 100);
+						uint32_t base_pwr_mw = (uint32_t)(((int64_t)wat_pwr * (100 + g_closed_loop_cfg.cal_pwr_shift_pct)) / 100);
+						int64_t delta_pwr = (int64_t)air_pwr - (int64_t)base_pwr_mw;
+						int64_t pwr_thresh = (int64_t)base_pwr_mw + (delta_pwr * (int64_t)g_closed_loop_cfg.dn_thresh_pct) / 100;
+
+						uint32_t live_pwr_mw = ina_snap[m].power_mw;
+						g_cl_live_pwr_mw[m] = live_pwr_mw;
+						g_cl_base_pwr_mw[m] = base_pwr_mw;
+						g_cl_live_rpm[m] = cur_rpm[m];
+						g_cl_base_rpm[m] = base_rpm;
+						g_cl_pwr_diff_x10[m] = (base_pwr_mw > 0) ? (int32_t)((((int64_t)live_pwr_mw - (int64_t)base_pwr_mw) * 1000LL) / (int64_t)base_pwr_mw) : 0;
+						g_cl_rpm_diff_x10[m] = (base_rpm > 0) ? (int32_t)((((int64_t)cur_rpm[m] - (int64_t)base_rpm) * 1000LL) / (int64_t)base_rpm) : 0;
+
+						int32_t eff_dn_th = ((int32_t)g_closed_loop_cfg.dn_thresh_pct * (int32_t)s_cl_pwm[m] + 50) / 100;
+						if (g_closed_loop_cfg.dn_thresh_pct > 0 && eff_dn_th < 1) eff_dn_th = 1;
+						int64_t rpm_drop_thresh = ((int64_t)base_rpm * (100 - (int64_t)g_closed_loop_cfg.rpm_drop_pct)) / 100;
+						bool is_water = (cur_rpm[m] <= (uint32_t)rpm_drop_thresh) &&
+						                ((int64_t)live_pwr_mw <= pwr_thresh) &&
+						                (g_cl_pwr_diff_x10[m] <= (eff_dn_th * 10));
+						g_cl_ok[m] = is_water ? 1 : 0;
+
+						uint32_t check_interval_ms = (uint32_t)g_closed_loop_cfg.check_sec * 1000U;
+						if ((uint32_t)(now_ms - s_cl_last_check_ms[m]) >= check_interval_ms) {
+							s_cl_last_check_ms[m] = now_ms;
+							if (!is_water) {
+								if (s_cl_pwm[m] > step) s_cl_pwm[m] -= (uint8_t)step;
+								else s_cl_pwm[m] = 0;
+								s_cl_settle_until_ms[m] = now_ms + CONFIG_APP_OP_SETTLE_MS;
+								if (cur_rpm[m] <= l_clip_rpm || s_cl_pwm[m] < AIR_CAL_MIN_PCT) {
+									s_cl_pwm[m] = 0;
+								}
+							} else {
+								if (cur_rpm[m] <= l_clip_rpm || s_cl_pwm[m] < AIR_CAL_MIN_PCT) {
+									s_cl_pwm[m] = 0;
+								}
+							}
+						}
+					} else if (in_dead_time) {
+						g_cl_ok[m] = 0;
+					}
+					target_pwm[m] = s_cl_pwm[m];
+				}
+			}
+			last_cl_seq = g_cl_cfg_seq;
+		} else {
+			s_cl_was_running = false;
+			for (int m = 0; m < NUM_MOTORS; m++) {
+				g_cl_ok[m] = 0;
+				target_pwm[m] = 0;
+			}
+			prof_stage = PROFILE_STAGE_IDLE;
+		}
+
+		/* 5. Apply PWM & Stall-Recovery Kick per motor */
+		for (int m = 0; m < NUM_MOTORS; m++) {
+			if (target_pwm[m] == 0) {
+				kick_active[m] = false;
+				kick_reset_active[m] = false;
+				applied_pwm[m] = 0;
+			} else {
+				if (last_target_pwm[m] == 0 && cur_rpm[m] == 0 && CONFIG_APP_MOTOR_KICK_PWM_PCT > 0) {
+					kick_active[m] = true;
+					kick_start_ms[m] = now_ms;
+				}
+				if (kick_reset_active[m]) {
+					if (now_ms - kick_reset_start_ms[m] >= CONFIG_APP_MOTOR_KICK_RESET_MS) {
+						kick_reset_active[m] = false;
+						kick_active[m] = true;
+						kick_start_ms[m] = now_ms;
+					} else {
+						applied_pwm[m] = 0;
+					}
+				} else if (kick_active[m]) {
+					if (cur_rpm[m] > 0) {
+						kick_active[m] = false;
+						applied_pwm[m] = target_pwm[m];
+					} else if (now_ms - kick_start_ms[m] >= 3000) {
+						kick_active[m] = false;
+						kick_reset_active[m] = true;
+						kick_reset_start_ms[m] = now_ms;
+						applied_pwm[m] = 0;
+					} else {
+						applied_pwm[m] = (target_pwm[m] < CONFIG_APP_MOTOR_KICK_PWM_PCT) ?
+						                 CONFIG_APP_MOTOR_KICK_PWM_PCT : target_pwm[m];
+					}
+				} else {
+					applied_pwm[m] = target_pwm[m];
+				}
+			}
+			last_target_pwm[m] = target_pwm[m];
+
+			if (applied_pwm[m] != last_hw_pwm[m]) {
+				last_hw_pwm[m] = applied_pwm[m];
+				if (pwm_is_ready_dt(&pwm_motors[m])) {
+					uint32_t pulse = (uint32_t)(((uint64_t)pwm_motors[m].period * applied_pwm[m]) / 100ULL);
+					pwm_set_dt(&pwm_motors[m], pwm_motors[m].period, pulse);
+				}
+			}
+		}
+
+		/* 6. Publish motor state */
+		{
+			k_spinlock_key_t sk = k_spin_lock(&motor_state_lock);
+			for (int m = 0; m < NUM_MOTORS; m++) {
+				g_motor_state.motor_rpm[m] = cur_rpm[m];
+				g_motor_state.pwm_pct[m] = applied_pwm[m];
+			}
+			g_motor_state.profile_stage = prof_stage;
+			g_motor_state.profile_elapsed_sec = prof_elapsed;
+			g_motor_state.profile_total_sec = prof_total;
+			k_spin_unlock(&motor_state_lock, sk);
+		}
+	}
+}
+
+/* ========================================================================= */
+/* Thread 2: Dual INA260 Sensor Aggregator (Priority 4)                      */
+/* ========================================================================= */
+static void sensor_aggregator_thread_fn(void *p1, void *p2, void *p3)
+{
+	ARG_UNUSED(p1);
+	ARG_UNUSED(p2);
+	ARG_UNUSED(p3);
+
+	printk("[Thread 2: Dual INA260 Aggregator] Started (Priority %d)\n", PRIORITY_SENSOR);
+
+	bool ina_ready[NUM_MOTORS] = {false, false};
+	if (!device_is_ready(i2c0_dev)) {
+		printk("[Thread 2] ERROR: i2c0 device not ready!\n");
+	} else {
+		for (int m = 0; m < NUM_MOTORS; m++) {
+			if (ina260_init_dev(i2c0_dev, ina260_addrs[m]) == 0) {
+				ina_ready[m] = true;
+				printk("[Thread 2] INA260 #%d initialized at 0x%02X\n", m + 1, ina260_addrs[m]);
+			} else {
+				printk("[Thread 2] WARN: INA260 #%d not detected at 0x%02X\n", m + 1, ina260_addrs[m]);
+			}
+		}
+	}
+
+	uint32_t sample_counter = 0;
+
+	while (1) {
+		k_sem_take(&timer_tick_sem, K_FOREVER);
+		sample_counter++;
+
+		ina_reading_t readings[NUM_MOTORS];
+		for (int m = 0; m < NUM_MOTORS; m++) {
+			memset(&readings[m], 0, sizeof(readings[m]));
+			if (ina_ready[m]) {
+				if (ina260_read_sample(i2c0_dev, ina260_addrs[m],
+				                       &readings[m].bus_mv,
+				                       &readings[m].current_ma,
+				                       &readings[m].power_mw) == 0) {
+					readings[m].ok = true;
+				}
+			}
+		}
+
+		{
+			k_spinlock_key_t ik = k_spin_lock(&ina_lock);
+			for (int m = 0; m < NUM_MOTORS; m++) {
+				g_ina_latest[m] = readings[m];
+			}
+			k_spin_unlock(&ina_lock, ik);
+		}
+
+		motor_state_t ms;
+		{
+			k_spinlock_key_t sk = k_spin_lock(&motor_state_lock);
+			ms = g_motor_state;
+			k_spin_unlock(&motor_state_lock, sk);
+		}
+
+		telemetry_full_t pkt;
+		memset(&pkt, 0, sizeof(pkt));
+		pkt.sample_id = sample_counter;
+		pkt.uptime_ms = k_uptime_get();
+		pkt.profile_stage = ms.profile_stage;
+		pkt.profile_elapsed_sec = ms.profile_elapsed_sec;
+		pkt.profile_total_sec = ms.profile_total_sec;
+		for (int m = 0; m < NUM_MOTORS; m++) {
+			pkt.m[m].motor_rpm = ms.motor_rpm[m];
+			pkt.m[m].pwm_pct = ms.pwm_pct[m];
+			pkt.m[m].bus_mv = readings[m].bus_mv;
+			pkt.m[m].current_ma = readings[m].current_ma;
+			pkt.m[m].power_mw = readings[m].power_mw;
+		}
+		get_formatted_time(pkt.iso_time, sizeof(pkt.iso_time), pkt.date_str, sizeof(pkt.date_str));
+
+		k_spinlock_key_t tk = k_spin_lock(&telemetry_spinlock);
+		latest_telemetry = pkt;
+		has_telemetry = true;
+		k_spin_unlock(&telemetry_spinlock, tk);
+	}
+}
+
+/* ========================================================================= */
+/* Thread 3: ST7789 LCD Display Engine (172x320, 4-Row Layout) (Priority 5)  */
+/* ========================================================================= */
+#define LCD_W           320
+#define LCD_H           172
+
+#define GAUGE_BAR_X     2
+#define GAUGE_BAR_W     220
+#define GAUGE_BAR_H     40
+
+#define TIME_PANEL_X    224
+#define TIME_PANEL_Y    2
+#define TIME_PANEL_W    94
+#define TIME_PANEL_H    168
+
+static uint16_t g_bar_buf[GAUGE_BAR_W * GAUGE_BAR_H];
+static uint16_t g_time_buf[TIME_PANEL_W * TIME_PANEL_H];
+
+static inline uint16_t rgb565(uint8_t r, uint8_t g, uint8_t b)
+{
+	uint16_t c = ((r & 0x1F) << 11) | ((g & 0x3F) << 5) | (b & 0x1F);
+	return sys_cpu_to_be16(c);
+}
+
+static const uint8_t font_6x11[24][11] = {
+	/* 0 */ { 0x1E, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x1E },
+	/* 1 */ { 0x0C, 0x1C, 0x3C, 0x0C, 0x0C, 0x0C, 0x0C, 0x0C, 0x0C, 0x0C, 0x3F },
+	/* 2 */ { 0x1E, 0x33, 0x03, 0x03, 0x06, 0x0C, 0x18, 0x30, 0x30, 0x33, 0x3F },
+	/* 3 */ { 0x1E, 0x33, 0x03, 0x03, 0x0E, 0x03, 0x03, 0x03, 0x03, 0x33, 0x1E },
+	/* 4 */ { 0x07, 0x0F, 0x1B, 0x33, 0x33, 0x3F, 0x03, 0x03, 0x03, 0x03, 0x07 },
+	/* 5 */ { 0x3F, 0x30, 0x30, 0x3E, 0x03, 0x03, 0x03, 0x03, 0x03, 0x33, 0x1E },
+	/* 6 */ { 0x1E, 0x33, 0x30, 0x30, 0x3E, 0x33, 0x33, 0x33, 0x33, 0x33, 0x1E },
+	/* 7 */ { 0x3F, 0x03, 0x06, 0x06, 0x0C, 0x0C, 0x18, 0x18, 0x30, 0x30, 0x30 },
+	/* 8 */ { 0x1E, 0x33, 0x33, 0x33, 0x1E, 0x33, 0x33, 0x33, 0x33, 0x33, 0x1E },
+	/* 9 */ { 0x1E, 0x33, 0x33, 0x33, 0x1F, 0x03, 0x03, 0x03, 0x03, 0x33, 0x1E },
+	/* / */ { 0x01, 0x03, 0x06, 0x06, 0x0C, 0x0C, 0x18, 0x18, 0x30, 0x30, 0x20 },
+	/* : */ { 0x00, 0x00, 0x0C, 0x0C, 0x00, 0x00, 0x00, 0x0C, 0x0C, 0x00, 0x00 },
+	/* - */ { 0x00, 0x00, 0x00, 0x00, 0x00, 0x3F, 0x00, 0x00, 0x00, 0x00, 0x00 },
+	/* + */ { 0x00, 0x00, 0x0C, 0x0C, 0x0C, 0x3F, 0x0C, 0x0C, 0x0C, 0x00, 0x00 },
+	/* N */ { 0x33, 0x33, 0x3B, 0x3B, 0x37, 0x37, 0x33, 0x33, 0x33, 0x33, 0x33 },
+	/* T */ { 0x3F, 0x0C, 0x0C, 0x0C, 0x0C, 0x0C, 0x0C, 0x0C, 0x0C, 0x0C, 0x0C },
+	/* P */ { 0x3E, 0x33, 0x33, 0x33, 0x3E, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30 },
+	/* S */ { 0x1E, 0x33, 0x30, 0x30, 0x1E, 0x03, 0x03, 0x03, 0x03, 0x33, 0x1E },
+	/* Y */ { 0x33, 0x33, 0x33, 0x1E, 0x0C, 0x0C, 0x0C, 0x0C, 0x0C, 0x0C, 0x0C },
+	/* C */ { 0x1E, 0x33, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x33, 0x1E },
+	/* U */ { 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x1E },
+	/* ' */ { 0x0C, 0x0C, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 },
+	/* " */ { 0x24, 0x24, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 },
+	/*   */ { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 },
+};
+
+static int font_char_index(char c)
+{
+	if (c >= '0' && c <= '9') return c - '0';
+	switch (c) {
+	case '/': return 10;
+	case ':': return 11;
+	case '-': return 12;
+	case '+': return 13;
+	case 'N': case 'n': return 14;
+	case 'T': case 't': return 15;
+	case 'P': case 'p': return 16;
+	case 'S': case 's': return 17;
+	case 'Y': case 'y': return 18;
+	case 'C': case 'c': return 19;
+	case 'U': case 'u': return 20;
+	case '\'': return 21;
+	case '"':  return 22;
+	default:   return 23;
+	}
+}
+
+static void font_char_span(char c, int *col_start, int *col_width)
+{
+	switch (c) {
+	case ':': case '\'': *col_start = 2; *col_width = 2; break;
+	case '"': *col_start = 0; *col_width = 4; break;
+	case ' ': *col_start = 0; *col_width = 2; break;
+	default:  *col_start = 0; *col_width = 6; break;
+	}
+}
+
+static int measure_string_scaled(const char *str, int scale, int gap_px)
+{
+	int w = 0;
+	bool first = true;
+	while (*str) {
+		int cs, cw;
+		font_char_span(*str++, &cs, &cw);
+		if (!first) w += gap_px;
+		w += cw * scale;
+		first = false;
+	}
+	return w;
+}
+
+static void draw_string_scaled(uint16_t *buf, int buf_w, int buf_h,
+                               int start_x, int start_y, const char *str,
+                               uint16_t text_color, int scale, int gap_px)
+{
+	int cur_x = start_x;
+	while (*str) {
+		char ch = *str++;
+		int idx = font_char_index(ch);
+		int cs, cw;
+		font_char_span(ch, &cs, &cw);
+		for (int row = 0; row < 11; row++) {
+			uint8_t bits = font_6x11[idx][row];
+			for (int col = 0; col < cw; col++) {
+				if (bits & (1 << (5 - (cs + col)))) {
+					for (int sy = 0; sy < scale; sy++) {
+						int py = start_y + row * scale + sy;
+						if (py < 0 || py >= buf_h) continue;
+						for (int sx = 0; sx < scale; sx++) {
+							int px = cur_x + col * scale + sx;
+							if (px >= 0 && px < buf_w) {
+								buf[py * buf_w + px] = text_color;
+							}
+						}
+					}
+				}
+			}
+		}
+		cur_x += cw * scale + gap_px;
+	}
+}
+
+static void render_gauge_bar(int x, int y, uint32_t pct, uint16_t fill_color)
+{
+	if (pct > 100U) pct = 100U;
+	uint16_t border_color = rgb565(14, 28, 14);
+	uint16_t empty_color  = rgb565(0, 0, 0);
+	uint32_t fill_w = (pct * (GAUGE_BAR_W - 2)) / 100U;
+
+	for (int row = 0; row < GAUGE_BAR_H; row++) {
+		for (int col = 0; col < GAUGE_BAR_W; col++) {
+			int idx = row * GAUGE_BAR_W + col;
+			if (row == 0 || row == GAUGE_BAR_H - 1 || col == 0 || col == GAUGE_BAR_W - 1) {
+				g_bar_buf[idx] = border_color;
+			} else {
+				g_bar_buf[idx] = ((uint32_t)(col - 1) < fill_w) ? fill_color : empty_color;
+			}
+		}
+	}
+
+	struct display_buffer_descriptor desc = {
+		.buf_size = sizeof(g_bar_buf),
+		.width = GAUGE_BAR_W,
+		.height = GAUGE_BAR_H,
+		.pitch = GAUGE_BAR_W,
+		.frame_incomplete = false,
+	};
+	display_write(display_dev, x, y, &desc, g_bar_buf);
+}
+
+static void render_load_bar(int x, int y, uint32_t left_pct, uint32_t right_pct,
+                            uint16_t left_color, uint16_t right_color)
+{
+	if (left_pct > 100U) left_pct = 100U;
+	if (right_pct > 100U) right_pct = 100U;
+
+	uint16_t border_color = rgb565(14, 28, 14);
+	uint16_t base_color   = rgb565(31, 63, 31);
+	uint16_t empty_color  = rgb565(0, 0, 0);
+
+	const int mid_col = GAUGE_BAR_W / 2;
+	const int half_w  = mid_col - 2;
+	uint32_t left_w   = (left_pct * (uint32_t)half_w) / 100U;
+	uint32_t right_w  = (right_pct * (uint32_t)half_w) / 100U;
+
+	for (int row = 0; row < GAUGE_BAR_H; row++) {
+		for (int col = 0; col < GAUGE_BAR_W; col++) {
+			int idx = row * GAUGE_BAR_W + col;
+			if (row == 0 || row == GAUGE_BAR_H - 1 || col == 0 || col == GAUGE_BAR_W - 1) {
+				g_bar_buf[idx] = border_color;
+			} else if (col == mid_col - 1 || col == mid_col) {
+				g_bar_buf[idx] = base_color;
+			} else if (col < mid_col - 1) {
+				uint32_t dist = (uint32_t)((mid_col - 1) - col);
+				g_bar_buf[idx] = (dist <= left_w) ? left_color : empty_color;
+			} else {
+				uint32_t dist = (uint32_t)(col - mid_col);
+				g_bar_buf[idx] = (dist <= right_w) ? right_color : empty_color;
+			}
+		}
+	}
+
+	struct display_buffer_descriptor desc = {
+		.buf_size = sizeof(g_bar_buf),
+		.width = GAUGE_BAR_W,
+		.height = GAUGE_BAR_H,
+		.pitch = GAUGE_BAR_W,
+		.frame_incomplete = false,
+	};
+	display_write(display_dev, x, y, &desc, g_bar_buf);
+}
+
+static void render_time_panel(int x, int y, uint8_t mon, uint8_t day,
+                              uint8_t hour, uint8_t min, uint8_t sec,
+                              bool is_synced, uint32_t rem_sec)
+{
+	uint16_t border_color = rgb565(14, 28, 14);
+	uint16_t bg_color     = rgb565(0, 0, 0);
+	uint16_t sync_col     = is_synced ? rgb565(0, 63, 0) : rgb565(31, 40, 0);
+	uint16_t date_col     = is_synced ? rgb565(0, 63, 31) : rgb565(31, 40, 0);
+	uint16_t time_col     = rgb565(31, 63, 31);
+
+	for (int row = 0; row < TIME_PANEL_H; row++) {
+		for (int col = 0; col < TIME_PANEL_W; col++) {
+			int idx = row * TIME_PANEL_W + col;
+			if (row == 0 || row == TIME_PANEL_H - 1 || col == 0 || col == TIME_PANEL_W - 1) {
+				g_time_buf[idx] = border_color;
+			} else {
+				g_time_buf[idx] = bg_color;
+			}
+		}
+	}
+
+	const char *sync_str = is_synced ? "SYNC" : "NTP";
+	int sw = measure_string_scaled(sync_str, 2, 2);
+	draw_string_scaled(g_time_buf, TIME_PANEL_W, TIME_PANEL_H, (TIME_PANEL_W - sw) / 2, 14, sync_str, sync_col, 2, 2);
+
+	char date_str[10];
+	snprintf(date_str, sizeof(date_str), "%02u/%02u", mon, day);
+	int dw = measure_string_scaled(date_str, 2, 2);
+	draw_string_scaled(g_time_buf, TIME_PANEL_W, TIME_PANEL_H, (TIME_PANEL_W - dw) / 2, 52, date_str, date_col, 2, 2);
+
+	char time_str[16];
+	snprintf(time_str, sizeof(time_str), "%02u:%02u:%02u", hour, min, sec);
+	int tw = measure_string_scaled(time_str, 2, 1);
+	draw_string_scaled(g_time_buf, TIME_PANEL_W, TIME_PANEL_H, (TIME_PANEL_W - tw) / 2, 90, time_str, time_col, 2, 1);
+
+	char rem_str[16];
+	uint32_t rm = rem_sec / 60U;
+	uint32_t rs = rem_sec % 60U;
+	snprintf(rem_str, sizeof(rem_str), "%02u'%02u\"", rm, rs);
+	int rw = measure_string_scaled(rem_str, 2, 1);
+	draw_string_scaled(g_time_buf, TIME_PANEL_W, TIME_PANEL_H, (TIME_PANEL_W - rw) / 2, 128, rem_str, rgb565(0, 63, 0), 2, 1);
+
+	struct display_buffer_descriptor desc = {
+		.buf_size = sizeof(g_time_buf),
+		.width = TIME_PANEL_W,
+		.height = TIME_PANEL_H,
+		.pitch = TIME_PANEL_W,
+		.frame_incomplete = false,
+	};
+	display_write(display_dev, x, y, &desc, g_time_buf);
+}
+
+static void clear_screen_black(void)
+{
+	memset(g_bar_buf, 0, sizeof(g_bar_buf));
+	const int strip_h = 20;
+	struct display_buffer_descriptor desc = {
+		.buf_size = LCD_W * strip_h * sizeof(uint16_t),
+		.width = LCD_W,
+		.height = strip_h,
+		.pitch = LCD_W,
+		.frame_incomplete = false,
+	};
+	for (int y = 0; y < LCD_H; y += strip_h) {
+		int h = (y + strip_h <= LCD_H) ? strip_h : (LCD_H - y);
+		desc.height = h;
+		desc.buf_size = LCD_W * h * sizeof(uint16_t);
+		display_write(display_dev, 0, y, &desc, g_bar_buf);
+	}
+}
+
+static void display_thread_fn(void *p1, void *p2, void *p3)
+{
+	ARG_UNUSED(p1);
+	ARG_UNUSED(p2);
+	ARG_UNUSED(p3);
+
+	printk("[Thread 3: LCD Engine] Started (Priority %d)\n", PRIORITY_DISPLAY);
+
+	if (rgb_spec.port && device_is_ready(rgb_spec.port)) {
+		gpio_pin_configure_dt(&rgb_spec, GPIO_OUTPUT_INACTIVE);
+	}
+
+	if (!device_is_ready(display_dev)) {
+		printk("[Thread 3] Display device not ready!\n");
+		return;
+	}
+
+	clear_screen_black();
+	display_blanking_off(display_dev);
+
+	if (pwm_lcd_bl.dev && device_is_ready(pwm_lcd_bl.dev)) {
+		uint32_t pulse_ns = (uint32_t)(((uint64_t)pwm_lcd_bl.period * LCD_BL_PCT) / 100ULL);
+		pwm_set_dt(&pwm_lcd_bl, pwm_lcd_bl.period, pulse_ns);
+	}
+
+	uint16_t color_pwm     = rgb565(0, 63, 31);
+	uint16_t color_fg      = rgb565(0, 63, 0);
+	uint16_t color_rpm_red = rgb565(0, 45, 31);
+	uint16_t color_pwr_inc = rgb565(31, 32, 0);
+
+	uint32_t s_pwm = 0, s_fg = 0;
+	uint32_t s_m1_red = 0, s_m1_inc = 0;
+	uint32_t s_m2_red = 0, s_m2_inc = 0;
+
+	while (1) {
+		motor_state_t ms;
+		{
+			k_spinlock_key_t sk = k_spin_lock(&motor_state_lock);
+			ms = g_motor_state;
+			k_spin_unlock(&motor_state_lock, sk);
+		}
+
+		uint32_t max_rpm = g_air_cal[0].valid ? g_air_cal[0].max_rpm_103_ceil : CONFIG_APP_MAX_FG_RPM;
+		uint32_t fg_pct  = (max_rpm > 0U) ? ((ms.motor_rpm[0] * 100U) / max_rpm) : 0U;
+
+		int32_t r1 = g_cl_rpm_diff_x10[0], p1_d = g_cl_pwr_diff_x10[0];
+		int32_t r2 = g_cl_rpm_diff_x10[1], p2_d = g_cl_pwr_diff_x10[1];
+		uint32_t m1_red = (r1 < 0) ? (uint32_t)((-r1) / 10) : 0U;
+		uint32_t m1_inc = (p1_d > 0) ? (uint32_t)(p1_d / 10) : 0U;
+		uint32_t m2_red = (r2 < 0) ? (uint32_t)((-r2) / 10) : 0U;
+		uint32_t m2_inc = (p2_d > 0) ? (uint32_t)(p2_d / 10) : 0U;
+
+		s_pwm    = (s_pwm * 3 + ms.pwm_pct[0]) / 4;
+		s_fg     = (s_fg * 3 + fg_pct) / 4;
+		s_m1_red = (s_m1_red * 3 + m1_red) / 4;
+		s_m1_inc = (s_m1_inc * 3 + m1_inc) / 4;
+		s_m2_red = (s_m2_red * 3 + m2_red) / 4;
+		s_m2_inc = (s_m2_inc * 3 + m2_inc) / 4;
+
+		/* 4 Stacked Bars on Left: Y = 2..41, 45..84, 88..127, 131..170 */
+		render_gauge_bar(GAUGE_BAR_X, 2, s_pwm, color_pwm);
+		render_gauge_bar(GAUGE_BAR_X, 45, s_fg, color_fg);
+		render_load_bar(GAUGE_BAR_X, 88, s_m1_red, s_m1_inc, color_rpm_red, color_pwr_inc);
+		render_load_bar(GAUGE_BAR_X, 131, s_m2_red, s_m2_inc, color_rpm_red, color_pwr_inc);
+
+		uint8_t mon = 1, day = 1, hr = 0, mn = 0, sc = 0;
+		if (ntp_synced) {
+			int64_t now_sec = ntp_base_unix_sec + (k_uptime_get() - ntp_base_uptime_ms) / 1000LL;
+			time_t t_loc = (time_t)(now_sec + CONFIG_APP_TIMEZONE_OFFSET_SEC);
+			struct tm tm_v;
+			gmtime_r(&t_loc, &tm_v);
+			mon = (uint8_t)(tm_v.tm_mon + 1);
+			day = (uint8_t)tm_v.tm_mday;
+			hr  = (uint8_t)tm_v.tm_hour;
+			mn  = (uint8_t)tm_v.tm_min;
+			sc  = (uint8_t)tm_v.tm_sec;
+		} else {
+			uint32_t up = (uint32_t)(k_uptime_get() / 1000LL);
+			hr = (uint8_t)((up / 3600U) % 24U);
+			mn = (uint8_t)((up / 60U) % 60U);
+			sc = (uint8_t)(up % 60U);
+		}
+		uint32_t rem = (ms.profile_total_sec > ms.profile_elapsed_sec) ?
+		               (uint32_t)(ms.profile_total_sec - ms.profile_elapsed_sec) : 0U;
+		render_time_panel(TIME_PANEL_X, TIME_PANEL_Y, mon, day, hr, mn, sc, ntp_synced, rem);
+
+		k_sleep(K_MSEC(100));
+	}
+}
+
+/* ========================================================================= */
+/* Thread 4: FAT32 SD Card Logger (Priority 9)                               */
+/* ========================================================================= */
+static FATFS fat_fs;
+static struct fs_mount_t sd_mp = {
+	.type = FS_FATFS,
+	.fs_data = &fat_fs,
+	.mnt_point = "/SD:",
+};
+static bool sdcard_mounted = false;
+
+static void sd_logging_thread_fn(void *p1, void *p2, void *p3)
+{
+	ARG_UNUSED(p1);
+	ARG_UNUSED(p2);
+	ARG_UNUSED(p3);
+
+	printk("[Thread 4: SD Card Logger] Started (Priority %d)\n", PRIORITY_SD_LOGGER);
+	if (fs_mount(&sd_mp) == 0) {
+		sdcard_mounted = true;
+		printk("[Thread 4: SD Card] Mounted at %s\n", sd_mp.mnt_point);
+	} else {
+		printk("[Thread 4: SD Card] Mount failed (no card or not formatted)\n");
+		return;
+	}
+
+	uint32_t last_logged_id = 0;
+	char cur_date[16] = "";
+	struct fs_file_t file;
+	fs_file_t_init(&file);
+	bool file_open = false;
+
+	while (1) {
+		k_sleep(K_MSEC(200));
+		telemetry_full_t pkt;
+		bool got = false;
+		{
+			k_spinlock_key_t tk = k_spin_lock(&telemetry_spinlock);
+			if (has_telemetry && latest_telemetry.sample_id != last_logged_id) {
+				pkt = latest_telemetry;
+				got = true;
+			}
+			k_spin_unlock(&telemetry_spinlock, tk);
+		}
+		if (!got) continue;
+		last_logged_id = pkt.sample_id;
+
+		if (!file_open || strcmp(cur_date, pkt.date_str) != 0) {
+			if (file_open) {
+				fs_close(&file);
+				file_open = false;
+			}
+			strncpy(cur_date, pkt.date_str, sizeof(cur_date) - 1);
+			char path[48];
+			snprintf(path, sizeof(path), "/SD:/tel_%s.csv", cur_date);
+			if (fs_open(&file, path, FS_O_CREATE | FS_O_WRITE | FS_O_APPEND) == 0) {
+				file_open = true;
+				struct fs_dirent st;
+				if (fs_stat(path, &st) == 0 && st.size == 0) {
+					static const char hdr[] = "id,time,rpm1,pwm1,v1_mv,c1_ma,p1_mw,rpm2,pwm2,v2_mv,c2_ma,p2_mw\n";
+					fs_write(&file, hdr, sizeof(hdr) - 1);
+				}
+			}
+		}
+
+		if (file_open) {
+			char line[160];
+			int n = snprintf(line, sizeof(line), "%u,%s,%u,%u,%u,%d,%u,%u,%u,%u,%d,%u\n",
+			                 pkt.sample_id, pkt.iso_time,
+			                 pkt.m[0].motor_rpm, pkt.m[0].pwm_pct, pkt.m[0].bus_mv, pkt.m[0].current_ma, pkt.m[0].power_mw,
+			                 pkt.m[1].motor_rpm, pkt.m[1].pwm_pct, pkt.m[1].bus_mv, pkt.m[1].current_ma, pkt.m[1].power_mw);
+			fs_write(&file, line, (size_t)n);
+			if ((pkt.sample_id % 10U) == 0U) {
+				fs_sync(&file);
+			}
+		}
+	}
+}
+
+/* ========================================================================= */
+/* Embedded Web Dashboard (Dual-Motor Passive-Reduce UI + OTA)               */
+/* ========================================================================= */
+static const char INDEX_HTML[] =
+"HTTP/1.1 200 OK\r\n"
+"Content-Type: text/html; charset=utf-8\r\n"
+"Cache-Control: no-cache\r\n"
+"Connection: close\r\n\r\n"
+"<!DOCTYPE html><html lang='en'><head><meta charset='UTF-8'>"
+"<meta name='viewport' content='width=device-width,initial-scale=1'>"
+"<title>ESP32-C5 Dual-Motor Passive-Reduce</title>"
+"<style>"
+"*{box-sizing:border-box;margin:0;padding:0}"
+"body{font-family:system-ui,-apple-system,sans-serif;background:#0f172a;color:#e2e8f0;padding:16px}"
+".hdr{display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;flex-wrap:wrap;gap:8px}"
+".hdr h1{font-size:1.15rem;color:#38bdf8}"
+".badge{font-size:.75rem;padding:4px 10px;border-radius:999px;background:#1e293b;border:1px solid #334155}"
+".grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:14px;margin-bottom:14px}"
+".card{background:#1e293b;border:1px solid #334155;border-radius:10px;padding:14px}"
+".card h2{font-size:.95rem;color:#94a3b8;margin-bottom:10px;display:flex;justify-content:space-between}"
+".stats{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}"
+".st{background:#0f172a;padding:8px;border-radius:6px;text-align:center}"
+".st .lbl{font-size:.7rem;color:#64748b}.st .val{font-size:1.05rem;font-weight:700;color:#f8fafc}"
+".row{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:8px}"
+"input,select{background:#0f172a;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:6px 8px;width:82px;font-size:.82rem}"
+"button{background:#0284c7;color:#fff;border:none;border-radius:6px;padding:7px 12px;cursor:pointer;font-size:.82rem;font-weight:600}"
+"button:hover{background:#0369a1}button.danger{background:#dc2626}button.warn{background:#d97706}button.ok{background:#059669}"
+".fg{display:grid;grid-template-columns:repeat(auto-fit,minmax(135px,1fr));gap:8px;margin-top:8px}"
+".fi{display:flex;flex-direction:column;font-size:.74rem;color:#94a3b8;gap:3px}"
+"table{width:100%;border-collapse:collapse;font-size:.75rem;margin-top:8px}"
+"th,td{border-bottom:1px solid #334155;padding:4px 6px;text-align:right}th{color:#94a3b8}"
+"</style></head><body>"
+"<div class='hdr'><h1>ESP32-C5 Dual-Motor Passive-Reduce (" FW_VERSION ")</h1>"
+"<span class='badge' id='st'>Connecting...</span></div>"
+"<div class='grid'>"
+"<div class='card'><h2><span>Motor 1 (FG1=GPIO0 / PWM1=GPIO1 / INA260@0x41)</span><span id='cl1'>--</span></h2>"
+"<div class='stats'>"
+"<div class='st'><div class='lbl'>RPM</div><div class='val' id='rpm1'>0</div></div>"
+"<div class='st'><div class='lbl'>PWM %</div><div class='val' id='pwm1'>0%</div></div>"
+"<div class='st'><div class='lbl'>Power</div><div class='val' id='pwr1'>0 mW</div></div>"
+"<div class='st'><div class='lbl'>Bus V</div><div class='val' id='v1'>0.00 V</div></div>"
+"<div class='st'><div class='lbl'>Current</div><div class='val' id='c1'>0 mA</div></div>"
+"<div class='st'><div class='lbl'>dP / dR</div><div class='val' id='dr1'>0 / 0</div></div>"
+"</div></div>"
+"<div class='card'><h2><span>Motor 2 (FG2=GPIO2 / PWM2=GPIO3 / INA260@0x44)</span><span id='cl2'>--</span></h2>"
+"<div class='stats'>"
+"<div class='st'><div class='lbl'>RPM</div><div class='val' id='rpm2'>0</div></div>"
+"<div class='st'><div class='lbl'>PWM %</div><div class='val' id='pwm2'>0%</div></div>"
+"<div class='st'><div class='lbl'>Power</div><div class='val' id='pwr2'>0 mW</div></div>"
+"<div class='st'><div class='lbl'>Bus V</div><div class='val' id='v2'>0.00 V</div></div>"
+"<div class='st'><div class='lbl'>Current</div><div class='val' id='c2'>0 mA</div></div>"
+"<div class='st'><div class='lbl'>dP / dR</div><div class='val' id='dr2'>0 / 0</div></div>"
+"</div></div></div>"
+"<div class='card' style='margin-bottom:14px'><h2>Control & Passive-Reduce Parameters</h2>"
+"<div class='row'>"
+"<select id='mmask' style='width:120px'><option value='3'>Both Motors</option><option value='1'>Motor 1 Only</option><option value='2'>Motor 2 Only</option></select>"
+"<button class='ok' onclick='sendPwm(1)'>Start Passive-Reduce</button>"
+"<button class='danger' onclick='sendPwm(2)'>Stop</button>"
+"<input type='number' id='manpwm' value='50' min='0' max='100'>"
+"<button onclick='sendPwm(3)'>Set Manual %</button>"
+"<button class='warn' onclick='sendCal(\"air\")'>Cal Air</button>"
+"<button class='warn' onclick='sendCal(\"water\")'>Cal Water</button>"
+"<button onclick='sendCal(\"stop\")'>Stop Cal</button>"
+"<span id='calst' style='font-size:.8rem;color:#fbbf24'></span>"
+"</div>"
+"<div class='fg'>"
+"<div class='fi'>Start PWM %<input id='sp' type='number' value='80'></div>"
+"<div class='fi'>Lower Clip %<input id='lc' type='number' value='25'></div>"
+"<div class='fi'>Check Sec<input id='cs' type='number' value='10'></div>"
+"<div class='fi'>Gain Down %<input id='gd' type='number' value='5'></div>"
+"<div class='fi'>Dn Thresh %<input id='dt' type='number' value='30'></div>"
+"<div class='fi'>RPM Drop %<input id='rd' type='number' value='3'></div>"
+"<div class='fi'>Dead Detect s<input id='dd' type='number' value='120'></div>"
+"<div class='fi'>Cutoff s<input id='co' type='number' value='360'></div>"
+"<div class='fi'>Cycle Total s<input id='st_s' type='number' value='600'></div>"
+"</div>"
+"<div class='row'><button onclick='saveCl()'>Apply Closed-Loop Config</button></div>"
+"</div>"
+"<div class='card'><h2>Firmware OTA & System</h2>"
+"<div class='row'>"
+"<input type='file' id='otaf' accept='.bin' style='width:240px'>"
+"<button onclick='doOta()'>Upload OTA (.signed.bin)</button>"
+"<button class='danger' onclick='fetch(\"/api/reboot\",{method:\"POST\"})'>Reboot</button>"
+"<span id='otast' style='font-size:.8rem'></span>"
+"</div></div>"
+"<script>"
+"const es=new EventSource('/events');"
+"es.onmessage=e=>{const d=JSON.parse(e.data);"
+"document.getElementById('st').textContent=`${d.time} | Stage:${d.prof_sec}/${d.prof_tot}s | Clients:${d.clients}`;"
+"document.getElementById('rpm1').textContent=d.rpm1;document.getElementById('pwm1').textContent=d.pwm1+'%';"
+"document.getElementById('pwr1').textContent=d.p1+' mW';document.getElementById('v1').textContent=d.v1+' V';"
+"document.getElementById('c1').textContent=d.c1+' mA';document.getElementById('cl1').textContent=d.cl1_ok?'WATER':'DRY';"
+"document.getElementById('dr1').textContent=(d.cl1_dp/10).toFixed(1)+'% / '+(d.cl1_dr/10).toFixed(1)+'%';"
+"document.getElementById('rpm2').textContent=d.rpm2;document.getElementById('pwm2').textContent=d.pwm2+'%';"
+"document.getElementById('pwr2').textContent=d.p2+' mW';document.getElementById('v2').textContent=d.v2+' V';"
+"document.getElementById('c2').textContent=d.c2+' mA';document.getElementById('cl2').textContent=d.cl2_ok?'WATER':'DRY';"
+"document.getElementById('dr2').textContent=(d.cl2_dp/10).toFixed(1)+'% / '+(d.cl2_dr/10).toFixed(1)+'%';};"
+"es.addEventListener('cal',e=>{const c=JSON.parse(e.data);"
+"document.getElementById('calst').textContent=c.status?`Calibrating (${c.status===1?'Air':'Water'}): ${c.prog}%`:'';});"
+"function sendPwm(a){const m=document.getElementById('mmask').value,p=document.getElementById('manpwm').value;"
+"fetch('/api/pwm',{method:'POST',body:`action=${a}&pwm=${p}&mask=${m}`});}"
+"function sendCal(a){fetch('/api/cal',{method:'POST',body:`action=${a}`});}"
+"function saveCl(){const b=['sp','lc','cs','gd','dt','rd','dd','co'].map(k=>k+'='+document.getElementById(k).value).join('&')"
+"+'&st='+document.getElementById('st_s').value;"
+"fetch('/api/cl_cfg',{method:'POST',body:b});}"
+"async function doOta(){const f=document.getElementById('otaf').files[0];if(!f)return;"
+"document.getElementById('otast').textContent='Uploading...';"
+"const r=await fetch('/api/ota',{method:'POST',body:f});"
+"document.getElementById('otast').textContent=await r.text();}"
+"</script></body></html>";
+
+/* ========================================================================= */
+/* HTTP & Wi-Fi Helpers                                                      */
+/* ========================================================================= */
+static int send_all(int fd, const void *buf, size_t len)
+{
+	const uint8_t *p = (const uint8_t *)buf;
+	size_t sent = 0;
+	while (sent < len) {
+		int r = zsock_send(fd, p + sent, len - sent, 0);
+		if (r < 0) {
+			if (errno == EAGAIN || errno == EWOULDBLOCK) {
+				k_sleep(K_MSEC(5));
+				continue;
+			}
+			return -1;
+		}
+		sent += (size_t)r;
+	}
+	return (int)sent;
+}
+
+static int send_sse_frame(int fd, const char *buf, size_t len)
+{
+	int r = zsock_send(fd, buf, len, ZSOCK_MSG_DONTWAIT);
+	if (r < 0) {
+		if (errno == EAGAIN || errno == EWOULDBLOCK) return 0;
+		return -1;
+	}
+	return r;
+}
+
+static bool parse_kv_int(const char *body, const char *key, int *out)
+{
+	size_t klen = strlen(key);
+	const char *p = body;
+	while ((p = strstr(p, key)) != NULL) {
+		if ((p == body || *(p - 1) == '&') && p[klen] == '=') {
+			*out = atoi(p + klen + 1);
+			return true;
+		}
+		p += klen;
+	}
+	return false;
+}
+
+static struct net_mgmt_event_callback wifi_cb;
+static struct net_mgmt_event_callback ipv4_cb;
+
+static void wifi_mgmt_handler(struct net_mgmt_event_callback *cb, uint64_t mgmt_event, struct net_if *iface)
+{
+	ARG_UNUSED(cb);
+	ARG_UNUSED(iface);
+
+	if (mgmt_event == NET_EVENT_WIFI_CONNECT_RESULT) {
+		const struct wifi_status *status = (const struct wifi_status *)cb->info;
+		if (status && status->status == 0) {
+			wifi_connected = true;
+			printk("[Wi-Fi] Connected!\n");
+		} else {
+			wifi_connected = false;
+			wifi_has_ip = false;
+			printk("[Wi-Fi] Connect failed (%d)\n", status ? status->status : -1);
+		}
+	} else if (mgmt_event == NET_EVENT_WIFI_DISCONNECT_RESULT) {
+		wifi_connected = false;
+		wifi_has_ip = false;
+		printk("[Wi-Fi] Disconnected\n");
+	}
+}
+
+static void ipv4_mgmt_handler(struct net_mgmt_event_callback *cb, uint64_t mgmt_event, struct net_if *iface)
+{
+	ARG_UNUSED(cb);
+	if (mgmt_event == NET_EVENT_IPV4_ADDR_ADD) {
+		struct in_addr *addr = net_if_ipv4_get_global_addr(iface, NET_ADDR_PREFERRED);
+		if (addr) {
+			net_addr_ntop(AF_INET, addr, wifi_ip_addr, sizeof(wifi_ip_addr));
+			wifi_has_ip = true;
+			printk("[Wi-Fi] IPv4 Acquired: http://%s/\n", wifi_ip_addr);
+		}
+	}
+}
+
+static void trigger_wifi_connect(void)
+{
+	struct net_if *iface = net_if_get_default();
+	if (!iface) return;
+
+	struct wifi_connect_req_params params = {0};
+	params.ssid = CONFIG_APP_WIFI_SSID;
+	params.ssid_length = strlen(CONFIG_APP_WIFI_SSID);
+	params.psk = CONFIG_APP_WIFI_PSK;
+	params.psk_length = strlen(CONFIG_APP_WIFI_PSK);
+	params.security = (params.psk_length > 0) ? WIFI_SECURITY_TYPE_PSK : WIFI_SECURITY_TYPE_NONE;
+	params.channel = (CONFIG_APP_WIFI_CHANNEL == 0) ? WIFI_CHANNEL_ANY : CONFIG_APP_WIFI_CHANNEL;
+	params.band = WIFI_FREQ_BAND_UNKNOWN;
+	params.mfp = WIFI_MFP_OPTIONAL;
+
+	if (params.ssid_length > 0) {
+		net_mgmt(NET_REQUEST_WIFI_CONNECT, iface, &params, sizeof(params));
+	}
+}
+
+/* ========================================================================= */
+/* Thread 5: Web Dashboard, SSE, & OTA Server (Priority 8)                   */
+/* ========================================================================= */
+static void wifi_http_thread_fn(void *p1, void *p2, void *p3)
+{
+	ARG_UNUSED(p1);
+	ARG_UNUSED(p2);
+	ARG_UNUSED(p3);
+
+	printk("[Thread 5: HTTP Server & Wi-Fi] Started (Priority %d)\n", PRIORITY_WIFI_HTTP);
+
+	for (int i = 0; i < MAX_SSE_CLIENTS; i++) {
+		sse_clients[i].fd = -1;
+	}
+
+	net_mgmt_init_event_callback(&wifi_cb, wifi_mgmt_handler,
+	                             NET_EVENT_WIFI_CONNECT_RESULT | NET_EVENT_WIFI_DISCONNECT_RESULT);
+	net_mgmt_add_event_callback(&wifi_cb);
+
+	net_mgmt_init_event_callback(&ipv4_cb, ipv4_mgmt_handler, NET_EVENT_IPV4_ADDR_ADD);
+	net_mgmt_add_event_callback(&ipv4_cb);
+
+	if (strlen(CONFIG_APP_STATIC_IP) > 0) {
+		struct net_if *iface = net_if_get_default();
+		struct in_addr ip, nm, gw;
+		if (iface && net_addr_pton(AF_INET, CONFIG_APP_STATIC_IP, &ip) == 0 &&
+		    net_addr_pton(AF_INET, CONFIG_APP_STATIC_NETMASK, &nm) == 0) {
+			net_if_ipv4_addr_add(iface, &ip, NET_ADDR_MANUAL, 0);
+			net_if_ipv4_set_netmask_by_addr(iface, &ip, &nm);
+			if (strlen(CONFIG_APP_STATIC_GW) > 0 && net_addr_pton(AF_INET, CONFIG_APP_STATIC_GW, &gw) == 0) {
+				net_if_ipv4_set_gw(iface, &gw);
+			}
+		}
+	} else {
+		struct net_if *iface = net_if_get_default();
+		if (iface) net_dhcpv4_start(iface);
+	}
+
+	trigger_wifi_connect();
+
+	int server_fd = -1;
+	int64_t last_reconnect_attempt = 0;
+
+	while (1) {
+		if (ota_reboot_pending) {
+			k_sleep(K_MSEC(500));
+			sys_reboot(SYS_REBOOT_COLD);
+		}
+
+		if (!wifi_connected) {
+			int64_t now = k_uptime_get();
+			if (now - last_reconnect_attempt > 10000LL) {
+				last_reconnect_attempt = now;
+				trigger_wifi_connect();
+			}
+		}
+
+		if (!wifi_has_ip) {
+			close_all_sse_clients();
+			if (server_fd >= 0) {
+				zsock_close(server_fd);
+				server_fd = -1;
+			}
+			k_sleep(K_MSEC(250));
+			continue;
+		}
+
+		if (server_fd < 0) {
+			server_fd = zsock_socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+			if (server_fd >= 0) {
+				int opt = 1;
+				zsock_setsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+				struct sockaddr_in addr = {
+					.sin_family = AF_INET,
+					.sin_port = htons(80),
+					.sin_addr.s_addr = htonl(INADDR_ANY),
+				};
+				if (zsock_bind(server_fd, (struct sockaddr *)&addr, sizeof(addr)) < 0 ||
+				    zsock_listen(server_fd, 4) < 0) {
+					zsock_close(server_fd);
+					server_fd = -1;
+					k_sleep(K_MSEC(1000));
+					continue;
+				}
+			}
+		}
+
+		struct zsock_pollfd pfd[1 + MAX_SSE_CLIENTS];
+		int pfd_to_client[MAX_SSE_CLIENTS];
+		pfd[0].fd = server_fd;
+		pfd[0].events = ZSOCK_POLLIN;
+		int num_fds = 1;
+
+		for (int i = 0; i < MAX_SSE_CLIENTS; i++) {
+			if (sse_clients[i].fd >= 0) {
+				pfd[num_fds].fd = sse_clients[i].fd;
+				pfd[num_fds].events = ZSOCK_POLLIN;
+				pfd_to_client[num_fds - 1] = i;
+				num_fds++;
+			}
+		}
+
+		int poll_ret = zsock_poll(pfd, num_fds, 100);
+		if (poll_ret > 0 && (pfd[0].revents & ZSOCK_POLLIN)) {
+			struct sockaddr_in cli_addr;
+			socklen_t cli_len = sizeof(cli_addr);
+			int cfd = zsock_accept(server_fd, (struct sockaddr *)&cli_addr, &cli_len);
+			if (cfd >= 0) {
+				static char req[1024];
+				int r = zsock_recv(cfd, req, sizeof(req) - 1, 0);
+				if (r > 0) {
+					req[r] = '\0';
+					char *body = strstr(req, "\r\n\r\n");
+					int hdr_len = body ? (int)(body - req + 4) : r;
+					body = body ? (body + 4) : "";
+
+					if (strncmp(req, "GET /events", 11) == 0) {
+						int slot = -1;
+						for (int i = 0; i < MAX_SSE_CLIENTS; i++) {
+							if (sse_clients[i].fd < 0) { slot = i; break; }
+						}
+						if (slot >= 0) {
+							static const char sse_hdr[] =
+								"HTTP/1.1 200 OK\r\n"
+								"Content-Type: text/event-stream\r\n"
+								"Cache-Control: no-cache\r\n"
+								"Connection: keep-alive\r\n\r\n";
+							send_all(cfd, sse_hdr, sizeof(sse_hdr) - 1);
+							sse_clients[slot].fd = cfd;
+							sse_clients[slot].last_sent_id = 0;
+							sse_clients[slot].last_cal_rev = 0;
+							sse_clients[slot].fail_cnt = 0;
+						} else {
+							zsock_close(cfd);
+						}
+					} else if (strncmp(req, "POST /api/pwm", 13) == 0) {
+						int act = 0, mpwm = 0, mask = 3;
+						parse_kv_int(body, "action", &act);
+						parse_kv_int(body, "pwm", &mpwm);
+						parse_kv_int(body, "mask", &mask);
+						if (mpwm < 0) mpwm = 0;
+						if (mpwm > 100) mpwm = 100;
+						k_spinlock_key_t pk = k_spin_lock(&pwm_ctrl_spinlock);
+						g_pwm_ctrl.action = (uint8_t)act;
+						g_pwm_ctrl.manual_pwm = (uint8_t)mpwm;
+						g_pwm_ctrl.motor_mask = (uint8_t)(mask & 0x03);
+						g_pwm_ctrl_seq++;
+						k_spin_unlock(&pwm_ctrl_spinlock, pk);
+						static const char ok[] = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK";
+						send_all(cfd, ok, sizeof(ok) - 1);
+						zsock_close(cfd);
+					} else if (strncmp(req, "POST /api/cl_cfg", 16) == 0) {
+						int v;
+						if (parse_kv_int(body, "sp", &v)) g_closed_loop_cfg.start_pwm_pct = (uint8_t)v;
+						if (parse_kv_int(body, "lc", &v)) g_closed_loop_cfg.lower_clip_pct = (uint8_t)v;
+						if (parse_kv_int(body, "cs", &v)) g_closed_loop_cfg.check_sec = (uint8_t)v;
+						if (parse_kv_int(body, "gd", &v)) g_closed_loop_cfg.gain_down_pct = (uint8_t)v;
+						if (parse_kv_int(body, "dt", &v)) g_closed_loop_cfg.dn_thresh_pct = (int16_t)v;
+						if (parse_kv_int(body, "rd", &v)) g_closed_loop_cfg.rpm_drop_pct = (uint8_t)v;
+						if (parse_kv_int(body, "dd", &v)) g_closed_loop_cfg.dead_detect_sec = (uint8_t)v;
+						if (parse_kv_int(body, "co", &v)) g_closed_loop_cfg.cutoff_sec = (uint16_t)v;
+						if (parse_kv_int(body, "st", &v)) g_closed_loop_cfg.stage_total_sec = (uint16_t)v;
+						g_cl_cfg_seq++;
+						g_cal_rev++;
+						static const char ok[] = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK";
+						send_all(cfd, ok, sizeof(ok) - 1);
+						zsock_close(cfd);
+					} else if (strncmp(req, "POST /api/cal", 13) == 0) {
+						if (strstr(body, "action=air")) g_cal_req = 1;
+						else if (strstr(body, "action=water")) g_cal_req = 2;
+						else g_cal_req = 3;
+						static const char ok[] = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK";
+						send_all(cfd, ok, sizeof(ok) - 1);
+						zsock_close(cfd);
+					} else if (strncmp(req, "POST /api/reboot", 16) == 0) {
+						static const char ok[] = "HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\nRebooting";
+						send_all(cfd, ok, sizeof(ok) - 1);
+						zsock_close(cfd);
+						ota_reboot_pending = true;
+					} else if (strncmp(req, "POST /api/ota", 13) == 0) {
+						int content_len = 0;
+						char *cl_hdr = strstr(req, "Content-Length:");
+						if (!cl_hdr) cl_hdr = strstr(req, "content-length:");
+						if (cl_hdr) content_len = atoi(cl_hdr + 15);
+
+						if (content_len <= 0) {
+							static const char err[] = "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\nMissing Content-Length";
+							send_all(cfd, err, sizeof(err) - 1);
+							zsock_close(cfd);
+						} else {
+							struct flash_img_context ota_ctx;
+							int rc = flash_img_init(&ota_ctx);
+							int rx_total = r - hdr_len;
+							if (rc == 0 && rx_total > 0) {
+								rc = flash_img_buffered_write(&ota_ctx, (const uint8_t *)body, (size_t)rx_total, false);
+							}
+							static uint8_t ota_buf[1024];
+							while (rc == 0 && rx_total < content_len) {
+								int n = zsock_recv(cfd, ota_buf, sizeof(ota_buf), 0);
+								if (n <= 0) { rc = -EIO; break; }
+								rx_total += n;
+								rc = flash_img_buffered_write(&ota_ctx, ota_buf, (size_t)n, false);
+							}
+							if (rc == 0) {
+								rc = flash_img_buffered_write(&ota_ctx, NULL, 0, true);
+							}
+							if (rc == 0 && boot_request_upgrade(BOOT_UPGRADE_TEST) == 0) {
+								static const char ok[] = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nOTA OK, rebooting...";
+								send_all(cfd, ok, sizeof(ok) - 1);
+								ota_reboot_pending = true;
+							} else {
+								static const char err[] = "HTTP/1.1 500 Error\r\nConnection: close\r\n\r\nOTA write failed";
+								send_all(cfd, err, sizeof(err) - 1);
+							}
+							zsock_close(cfd);
+						}
+					} else {
+						send_all(cfd, INDEX_HTML, sizeof(INDEX_HTML) - 1);
+						zsock_close(cfd);
+					}
+				} else {
+					zsock_close(cfd);
+				}
+			}
+		}
+
+		if (poll_ret > 0) {
+			for (int k = 1; k < num_fds; k++) {
+				int c_idx = pfd_to_client[k - 1];
+				int cfd = sse_clients[c_idx].fd;
+				if (cfd < 0) continue;
+				if (pfd[k].revents & (ZSOCK_POLLERR | ZSOCK_POLLHUP | ZSOCK_POLLNVAL)) {
+					close_sse_slot(c_idx);
+				}
+			}
+		}
+
+		telemetry_full_t cur;
+		bool has_pkt = false;
+		k_spinlock_key_t key = k_spin_lock(&telemetry_spinlock);
+		if (has_telemetry) {
+			cur = latest_telemetry;
+			has_pkt = true;
+		}
+		k_spin_unlock(&telemetry_spinlock, key);
+
+		if (has_pkt) {
+			int active_clients = 0;
+			for (int i = 0; i < MAX_SSE_CLIENTS; i++) {
+				if (sse_clients[i].fd >= 0) active_clients++;
+			}
+
+			char sse_data[640];
+			int sse_len = snprintf(sse_data, sizeof(sse_data),
+			                       "data: {\"id\":%u,\"stage\":%u,\"prof_sec\":%u,\"prof_tot\":%u,"
+			                       "\"rpm1\":%u,\"pwm1\":%u,\"v1\":\"%u.%02u\",\"c1\":%d,\"p1\":%u,"
+			                       "\"cl1_ok\":%d,\"cl1_dp\":%d,\"cl1_dr\":%d,"
+			                       "\"rpm2\":%u,\"pwm2\":%u,\"v2\":\"%u.%02u\",\"c2\":%d,\"p2\":%u,"
+			                       "\"cl2_ok\":%d,\"cl2_dp\":%d,\"cl2_dr\":%d,"
+			                       "\"uptime\":%lld,\"time\":\"%s\",\"clients\":%d,\"ntp\":%s}\n\n",
+			                       cur.sample_id, cur.profile_stage, cur.profile_elapsed_sec, cur.profile_total_sec,
+			                       cur.m[0].motor_rpm, cur.m[0].pwm_pct,
+			                       cur.m[0].bus_mv / 1000, (cur.m[0].bus_mv % 1000) / 10,
+			                       cur.m[0].current_ma, cur.m[0].power_mw,
+			                       g_cl_ok[0], g_cl_pwr_diff_x10[0], g_cl_rpm_diff_x10[0],
+			                       cur.m[1].motor_rpm, cur.m[1].pwm_pct,
+			                       cur.m[1].bus_mv / 1000, (cur.m[1].bus_mv % 1000) / 10,
+			                       cur.m[1].current_ma, cur.m[1].power_mw,
+			                       g_cl_ok[1], g_cl_pwr_diff_x10[1], g_cl_rpm_diff_x10[1],
+			                       (long long)cur.uptime_ms, cur.iso_time, active_clients, ntp_synced ? "true" : "false");
+
+			for (int i = 0; i < MAX_SSE_CLIENTS; i++) {
+				if (sse_clients[i].fd >= 0 && sse_clients[i].last_sent_id != cur.sample_id) {
+					int r = send_sse_frame(sse_clients[i].fd, sse_data, (size_t)sse_len);
+					if (r < 0) {
+						close_sse_slot(i);
+					} else if (r == 0) {
+						sse_clients[i].fail_cnt++;
+						if (sse_clients[i].fail_cnt >= 10U) close_sse_slot(i);
+					} else {
+						sse_clients[i].fail_cnt = 0;
+						sse_clients[i].last_sent_id = cur.sample_id;
+					}
+				}
+			}
+		}
+
+		uint32_t cal_rev = g_cal_rev;
+		bool need_cal = false;
+		for (int i = 0; i < MAX_SSE_CLIENTS; i++) {
+			if (sse_clients[i].fd >= 0 && sse_clients[i].last_cal_rev != cal_rev) {
+				need_cal = true;
+				break;
+			}
+		}
+		if (need_cal) {
+			static char cal_sse[2048];
+			int pos = snprintf(cal_sse, sizeof(cal_sse), "event: cal\ndata: ");
+			pos += build_cal_json(cal_sse + pos, sizeof(cal_sse) - pos - 4);
+			pos += snprintf(cal_sse + pos, sizeof(cal_sse) - pos, "\n\n");
+			for (int i = 0; i < MAX_SSE_CLIENTS; i++) {
+				if (sse_clients[i].fd >= 0 && sse_clients[i].last_cal_rev != cal_rev) {
+					int r = send_all(sse_clients[i].fd, cal_sse, (size_t)pos);
+					if (r < 0) close_sse_slot(i);
+					else sse_clients[i].last_cal_rev = cal_rev;
+				}
+			}
+		}
+	}
+}
+
+/* ========================================================================= */
+/* Thread 7: Decoupled NTP Client (Priority 11)                              */
+/* ========================================================================= */
+static void ntp_sync_thread_fn(void *p1, void *p2, void *p3)
+{
+	ARG_UNUSED(p1);
+	ARG_UNUSED(p2);
+	ARG_UNUSED(p3);
+
+	printk("[Thread 7: NTP Client] Started (Priority %d)\n", PRIORITY_NTP);
+	while (1) {
+		if (wifi_has_ip && !ntp_synced) {
+			struct sntp_time sntp_tm;
+			if (sntp_simple("pool.ntp.org", 5000, &sntp_tm) == 0) {
+				ntp_base_unix_sec = (int64_t)sntp_tm.seconds;
+				ntp_base_uptime_ms = k_uptime_get();
+				ntp_synced = true;
+				printk("[NTP] Time synced (epoch=%lld)\n", (long long)ntp_base_unix_sec);
+			}
+		}
+		k_sleep(K_SECONDS(ntp_synced ? 60 : 5));
+	}
+}
+
+/* ========================================================================= */
+/* Main Initialization & Thread Spawning                                     */
+/* ========================================================================= */
+int main(void)
+{
+	boot_write_img_confirmed();
+
+	printk("\n=================================================================\n");
+	printk("ESP32-C5 Dual-Motor Passive-Reduce (" FW_VERSION ")\n");
+	printk("=================================================================\n");
+
+	if (!device_is_ready(app_timer)) {
+		printk("CRITICAL: Hardware Timer not ready!\n");
+		return -1;
+	}
+
+	counter_start(app_timer);
+	uint32_t freq = counter_get_frequency(app_timer);
+	alarm_cfg.flags = 0;
+	alarm_cfg.ticks = freq / CONFIG_APP_SAMPLE_RATE_HZ;
+	alarm_cfg.callback = timer_alarm_callback;
+	alarm_cfg.user_data = NULL;
+	counter_set_channel_alarm(app_timer, 0, &alarm_cfg);
+
+	k_thread_create(&motor_speed_thread_data, motor_speed_stack,
+	                K_THREAD_STACK_SIZEOF(motor_speed_stack),
+	                motor_speed_thread_fn, NULL, NULL, NULL,
+	                PRIORITY_MOTOR_SPEED, 0, K_NO_WAIT);
+
+	k_thread_create(&sensor_thread_data, sensor_stack,
+	                K_THREAD_STACK_SIZEOF(sensor_stack),
+	                sensor_aggregator_thread_fn, NULL, NULL, NULL,
+	                PRIORITY_SENSOR, 0, K_NO_WAIT);
+
+	k_thread_create(&display_thread_data, display_stack,
+	                K_THREAD_STACK_SIZEOF(display_stack),
+	                display_thread_fn, NULL, NULL, NULL,
+	                PRIORITY_DISPLAY, 0, K_NO_WAIT);
+
+	k_thread_create(&sd_logger_thread_data, sd_logger_stack,
+	                K_THREAD_STACK_SIZEOF(sd_logger_stack),
+	                sd_logging_thread_fn, NULL, NULL, NULL,
+	                PRIORITY_SD_LOGGER, 0, K_NO_WAIT);
+
+	k_thread_create(&wifi_http_thread_data, wifi_http_stack,
+	                K_THREAD_STACK_SIZEOF(wifi_http_stack),
+	                wifi_http_thread_fn, NULL, NULL, NULL,
+	                PRIORITY_WIFI_HTTP, 0, K_NO_WAIT);
+
+	k_thread_create(&ntp_thread_data, ntp_stack,
+	                K_THREAD_STACK_SIZEOF(ntp_stack),
+	                ntp_sync_thread_fn, NULL, NULL, NULL,
+	                PRIORITY_NTP, 0, K_NO_WAIT);
+
+	return 0;
+}

@@ -9,6 +9,10 @@ if [[ -z "${ZEPHYR_BASE:-}" && -d "${REPO_ROOT}/zephyrproject/zephyr" ]]; then
 	export ZEPHYR_BASE="${REPO_ROOT}/zephyrproject/zephyr"
 fi
 
+if [[ -z "${CCACHE_DIR:-}" ]]; then
+	export CCACHE_DIR="${HOME}/.ccache"
+fi
+
 if [[ -d "${REPO_ROOT}/.venv/bin" ]]; then
 	export PATH="${REPO_ROOT}/.venv/bin:${PATH}"
 fi

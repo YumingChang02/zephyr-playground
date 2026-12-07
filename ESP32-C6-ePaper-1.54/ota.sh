@@ -13,17 +13,18 @@ set -e
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
-APP_DIR="${SCRIPT_DIR}/app"
-BUILD_DIR="${SCRIPT_DIR}/build"
+VERSION="${VERSION:-static_curve}"
+APP_DIR="${SCRIPT_DIR}/${VERSION}/app"
+BUILD_DIR="${SCRIPT_DIR}/${VERSION}/build"
 TARGET_BIN="${BUILD_DIR}/app/zephyr/zephyr.signed.bin"
 DEFAULT_IP="192.168.4.1"
 
 do_build() {
     echo "============================================================"
-    echo "==> Building ESP32-C6 firmware with sysbuild (MCUboot)..."
+    echo "==> Building ESP32-C6 firmware (${VERSION}) with sysbuild (MCUboot)..."
     echo "============================================================"
     cd "${SCRIPT_DIR}"
-    uv run west build -b esp32c6_devkitc/esp32c6/hpcore app --sysbuild
+    uv run west build -b esp32c6_devkitc/esp32c6/hpcore "${APP_DIR}" -d "${BUILD_DIR}" --sysbuild
     if [ ! -f "${TARGET_BIN}" ]; then
         echo "Error: ${TARGET_BIN} was not found after build!" >&2
         exit 1

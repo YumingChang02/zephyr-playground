@@ -1070,7 +1070,7 @@ static void sensor_aggregator_thread_fn(void *p1, void *p2, void *p3)
 
 #define GAUGE_BAR_X     2
 #define GAUGE_BAR_W     220
-#define GAUGE_BAR_H     54
+#define GAUGE_BAR_H     40
 
 #define TIME_PANEL_X    224
 #define TIME_PANEL_Y    2
@@ -1229,6 +1229,48 @@ static void render_gauge_bar(int x, int y, uint32_t pct, uint16_t fill_color)
 				} else {
 					g_bar_buf[idx] = empty_color;
 				}
+			}
+		}
+	}
+
+	struct display_buffer_descriptor desc = {
+		.buf_size = sizeof(g_bar_buf),
+		.width = GAUGE_BAR_W,
+		.height = GAUGE_BAR_H,
+		.pitch = GAUGE_BAR_W,
+		.frame_incomplete = false,
+	};
+	display_write(display_dev, x, y, &desc, g_bar_buf);
+}
+
+static void render_load_bar(int x, int y, uint32_t left_pct, uint32_t right_pct,
+                            uint16_t left_color, uint16_t right_color)
+{
+	if (left_pct > 100U) left_pct = 100U;
+	if (right_pct > 100U) right_pct = 100U;
+
+	uint16_t border_color = rgb565(14, 28, 14);
+	uint16_t base_color   = rgb565(31, 63, 31); /* White center baseline */
+	uint16_t empty_color  = rgb565(0, 0, 0);
+
+	const int mid_col = GAUGE_BAR_W / 2;
+	const int half_w  = mid_col - 2;
+	uint32_t left_w   = (left_pct * (uint32_t)half_w) / 100U;
+	uint32_t right_w  = (right_pct * (uint32_t)half_w) / 100U;
+
+	for (int row = 0; row < GAUGE_BAR_H; row++) {
+		for (int col = 0; col < GAUGE_BAR_W; col++) {
+			int idx = row * GAUGE_BAR_W + col;
+			if (row == 0 || row == GAUGE_BAR_H - 1 || col == 0 || col == GAUGE_BAR_W - 1) {
+				g_bar_buf[idx] = border_color;
+			} else if (col == mid_col - 1 || col == mid_col) {
+				g_bar_buf[idx] = base_color;
+			} else if (col < mid_col - 1) {
+				uint32_t dist = (uint32_t)((mid_col - 1) - col);
+				g_bar_buf[idx] = (dist <= left_w) ? left_color : empty_color;
+			} else {
+				uint32_t dist = (uint32_t)(col - mid_col);
+				g_bar_buf[idx] = (dist <= right_w) ? right_color : empty_color;
 			}
 		}
 	}
@@ -1450,33 +1492,47 @@ static void display_thread_fn(void *p1, void *p2, void *p3)
 		printk("[Thread 3] LCD Backlight PWM set to %d%% on GPIO 22\n", LCD_BL_PCT);
 	}
 
-	uint16_t color_pwm   = rgb565(0, 63, 31); /* Top: Cyan (PWM Target %) */
-	uint16_t color_fg    = rgb565(0, 63, 0);  /* Mid: Green (FG RPM %) */
-	uint16_t color_curr  = rgb565(31, 40, 0); /* Bot: Amber (Current mA %) */
+	uint16_t color_pwm     = rgb565(0, 63, 31); /* Row 1: Cyan (PWM Target %) */
+	uint16_t color_fg      = rgb565(0, 63, 0);  /* Row 2: Green (FG RPM %) */
+	uint16_t color_rpm_red = rgb565(0, 45, 31); /* Load Left: Sky Blue (RPM Reduction %) */
+	uint16_t color_pwr_inc = rgb565(31, 32, 0); /* Load Right: Amber (Power Increase %) */
 
 	static uint32_t s_smooth_pwm = 0;
 	static uint32_t s_smooth_fg = 0;
-	static uint32_t s_smooth_curr = 0;
+	static uint32_t s_smooth_m1_rpm_red = 0;
+	static uint32_t s_smooth_m1_pwr_inc = 0;
+	static uint32_t s_smooth_m2_rpm_red = 0;
+	static uint32_t s_smooth_m2_pwr_inc = 0;
 
 	while (1) {
 		uint32_t pwm_pct = g_disp_pwm_pct;
 		uint32_t rpm = g_disp_rpm;
-		int32_t cur_ma = g_disp_current_ma;
 
 		uint32_t max_rpm_scale = g_air_cal.valid ? g_air_cal.max_rpm_103_ceil : CONFIG_APP_MAX_FG_RPM;
 		uint32_t fg_pct = (max_rpm_scale > 0U) ? ((rpm * 100U) / max_rpm_scale) : 0U;
-		uint32_t cur_mag = (uint32_t)(cur_ma < 0 ? -cur_ma : cur_ma);
-		uint32_t curr_pct = (cur_mag * 100) / APP_MAX_CURRENT_MA;
-		if (curr_pct > 100) curr_pct = 100;
 
-		s_smooth_pwm  = (s_smooth_pwm * 3 + pwm_pct) / 4;
-		s_smooth_fg   = (s_smooth_fg * 3 + fg_pct) / 4;
-		s_smooth_curr = (s_smooth_curr * 3 + curr_pct) / 4;
+		int32_t rpm_diff_x10 = g_cl_rpm_diff_x10;
+		int32_t pwr_diff_x10 = g_cl_pwr_diff_x10;
+		uint32_t m1_rpm_red = (rpm_diff_x10 < 0) ? (uint32_t)((-rpm_diff_x10) / 10) : 0U;
+		uint32_t m1_pwr_inc = (pwr_diff_x10 > 0) ? (uint32_t)(pwr_diff_x10 / 10) : 0U;
+		if (m1_rpm_red > 100U) m1_rpm_red = 100U;
+		if (m1_pwr_inc > 100U) m1_pwr_inc = 100U;
 
-		/* 3 Stacked Bars on Left: Y = 2..55, 58..111, 114..167 */
+		uint32_t m2_rpm_red = 0U;
+		uint32_t m2_pwr_inc = 0U;
+
+		s_smooth_pwm        = (s_smooth_pwm * 3 + pwm_pct) / 4;
+		s_smooth_fg         = (s_smooth_fg * 3 + fg_pct) / 4;
+		s_smooth_m1_rpm_red = (s_smooth_m1_rpm_red * 3 + m1_rpm_red) / 4;
+		s_smooth_m1_pwr_inc = (s_smooth_m1_pwr_inc * 3 + m1_pwr_inc) / 4;
+		s_smooth_m2_rpm_red = (s_smooth_m2_rpm_red * 3 + m2_rpm_red) / 4;
+		s_smooth_m2_pwr_inc = (s_smooth_m2_pwr_inc * 3 + m2_pwr_inc) / 4;
+
+		/* 4 Stacked Bars on Left: Y = 2..41, 45..84, 88..127, 131..170 */
 		render_gauge_bar(GAUGE_BAR_X, 2, s_smooth_pwm, color_pwm);
-		render_gauge_bar(GAUGE_BAR_X, 58, s_smooth_fg, color_fg);
-		render_gauge_bar(GAUGE_BAR_X, 114, s_smooth_curr, color_curr);
+		render_gauge_bar(GAUGE_BAR_X, 45, s_smooth_fg, color_fg);
+		render_load_bar(GAUGE_BAR_X, 88, s_smooth_m1_rpm_red, s_smooth_m1_pwr_inc, color_rpm_red, color_pwr_inc);
+		render_load_bar(GAUGE_BAR_X, 131, s_smooth_m2_rpm_red, s_smooth_m2_pwr_inc, color_rpm_red, color_pwr_inc);
 
 		/* Compute continuous local time (real wall-clock if NTP locked, uptime if pending) */
 		int64_t now_ms = k_uptime_get();
