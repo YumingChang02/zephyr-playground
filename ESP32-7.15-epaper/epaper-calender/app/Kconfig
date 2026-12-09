@@ -1,0 +1,78 @@
+# Copyright (c) 2026
+# SPDX-License-Identifier: Apache-2.0
+
+mainmenu "ESP32-C5 7.5-inch E-Paper Calendar"
+
+menu "Wi-Fi & iCalendar (.ics) Sources"
+
+config APP_WIFI_SSID
+	string "Wi-Fi SSID"
+	default ""
+	help
+	  SSID of the Wi-Fi network to connect to.
+
+config APP_WIFI_PSK
+	string "Wi-Fi Password (PSK)"
+	default ""
+	help
+	  WPA2/WPA3 pre-shared key of the Wi-Fi network.
+
+config APP_WIFI_CHANNEL
+	int "Target Wi-Fi Channel (0 for Auto)"
+	default 0
+	range 0 14
+
+config APP_ENABLE_NETWORK
+	bool "Enable Wi-Fi & iCal Sync"
+	default y
+
+config APP_GOOGLE_ICS_URL
+	string "Google Calendar Secret iCal (.ics) URL"
+	default ""
+	help
+	  Full https:// (or http://) iCalendar URL from Google Calendar
+	  Settings -> Integrate calendar -> Secret address in iCal format.
+
+config APP_EXCHANGE_ICS_URL
+	string "Exchange / Outlook Published iCal (.ics) URL"
+	default ""
+	help
+	  Full https:// (or http://) iCalendar URL from Outlook / Exchange
+	  Settings -> Calendar -> Shared calendars -> Publish a calendar (ICS).
+
+endmenu
+
+menu "Display & Schedule Configuration"
+
+config APP_EPD_BW_MODE
+	bool "Use Fast Black & White Mode (1-bpp RAM)"
+	default y
+
+config APP_TZ_OFFSET_MINUTES
+	int "Local Timezone Offset from UTC (minutes)"
+	default 480
+	range -720 840
+
+config APP_ACTIVE_START_HOUR
+	int "Hourly Update Start Hour (0-23)"
+	default 8
+	range 0 23
+
+config APP_ACTIVE_END_HOUR
+	int "Hourly Update End Hour (0-23)"
+	default 19
+	range 0 23
+
+config APP_ACTIVE_INTERVAL_MIN
+	int "Update Interval During Active Hours (minutes)"
+	default 60
+	range 1 240
+
+config APP_SLEEP_INTERVAL_MIN
+	int "Update Interval During Off-Hours (minutes)"
+	default 240
+	range 60 720
+
+endmenu
+
+source "Kconfig.zephyr"

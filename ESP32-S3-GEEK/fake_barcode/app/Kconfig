@@ -1,0 +1,42 @@
+# Copyright (c) 2026
+# SPDX-License-Identifier: Apache-2.0
+
+mainmenu "Waveshare ESP32-S3-GEEK Fake Barcode Scanner"
+
+menu "Application Wi-Fi Configuration"
+
+config APP_WIFI_SSID
+	string "Wi-Fi SSID"
+	default ""
+	help
+	  SSID of the Wi-Fi network to connect to.
+
+config APP_WIFI_PSK
+	string "Wi-Fi Password (PSK)"
+	default ""
+	help
+	  WPA2/WPA3 pre-shared key (password) of the Wi-Fi network.
+
+config APP_STATIC_IP
+	string "Static IPv4 Address (Optional)"
+	default ""
+	help
+	  Optional static IPv4 address (e.g. "192.168.1.250").
+	  If empty, DHCPv4 is used automatically.
+
+config APP_STATIC_NETMASK
+	string "Static IPv4 Netmask"
+	default "255.255.255.0"
+	help
+	  Subnet mask for static IPv4 configuration.
+
+config APP_STATIC_GW
+	string "Static IPv4 Gateway"
+	default ""
+	help
+	  Default gateway IPv4 address (e.g. "192.168.1.1").
+
+endmenu
+
+source "samples/subsys/usb/common/Kconfig.sample_usbd"
+source "Kconfig.zephyr"

@@ -1,0 +1,28 @@
+/ {
+	chosen {
+		/* Route console to USB CDC ACM so USB OTG can host HID + Serial */
+		zephyr,console = &cdc_acm_uart0;
+		zephyr,shell-uart = &cdc_acm_uart0;
+	};
+
+	hid_dev_0: hid_dev_0 {
+		compatible = "zephyr,hid-device";
+		label = "HID0";
+		protocol-code = "keyboard";
+		in-report-size = <64>;
+		in-polling-period-us = <1000>;
+	};
+};
+
+/* Disable fixed USB Serial/JTAG so usb_otg owns the USB D+/D- pins */
+&usb_serial {
+	status = "disabled";
+};
+
+&zephyr_udc0 {
+	status = "okay";
+
+	cdc_acm_uart0: cdc_acm_uart0 {
+		compatible = "zephyr,cdc-acm-uart";
+	};
+};
