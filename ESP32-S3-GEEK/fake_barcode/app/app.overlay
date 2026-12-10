@@ -1,8 +1,20 @@
 / {
+	aliases {
+		lcd-bl = &lcd_bl;
+	};
+
 	chosen {
 		/* Route console to USB CDC ACM so USB OTG can host HID + Serial */
 		zephyr,console = &cdc_acm_uart0;
 		zephyr,shell-uart = &cdc_acm_uart0;
+	};
+
+	lcd_backlight {
+		compatible = "gpio-leds";
+		lcd_bl: lcd_bl_0 {
+			gpios = <&gpio0 7 GPIO_ACTIVE_HIGH>;
+			label = "LCD Backlight Control";
+		};
 	};
 
 	hid_dev_0: hid_dev_0 {

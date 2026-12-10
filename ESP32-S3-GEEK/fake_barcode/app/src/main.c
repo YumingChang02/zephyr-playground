@@ -20,6 +20,9 @@
 
 #include <zephyr/kernel.h>
 #include <zephyr/device.h>
+#include <zephyr/drivers/display.h>
+#include <zephyr/drivers/gpio.h>
+#include <zephyr/sys/byteorder.h>
 #include <zephyr/sys/printk.h>
 #include <zephyr/data/json.h>
 
@@ -39,14 +42,18 @@
 #include <string.h>
 #include <strings.h>
 
+#include "barcode_decoder.h"
+#include "psram_alloc.h"
+
 #define HTTP_PORT          80
 #define SCANNER_ID         "ESP32-S3-HID-SCANNER"
 #define MAX_SCAN_HISTORY   16
 #define MAX_FORMAT_LEN     32
 #define MAX_DATA_LEN       512
 #define MAX_FILENAME_LEN   64
-#define HTTP_RX_BUF_SIZE   2048
-#define HTTP_TX_BUF_SIZE   4096
+#define HTTP_RX_BUF_SIZE      2048
+#define HTTP_TX_BUF_SIZE      4096
+#define MAX_IMAGE_UPLOAD_SIZE (512 * 1024)
 
 /* ========================================================================= */
 /* USB HID Keyboard State & ASCII-to-HID Mapping                             */
@@ -70,11 +77,14 @@ static const struct device *hid_dev;
 static volatile bool kb_ready;
 static K_MUTEX_DEFINE(hid_mutex);
 
+static void lcd_update(void);
+
 static void kb_iface_ready(const struct device *dev, const bool ready)
 {
 	ARG_UNUSED(dev);
 	kb_ready = ready;
 	printk("[USB HID] Keyboard interface %s\n", ready ? "READY" : "NOT READY");
+	lcd_update();
 }
 
 static int kb_get_report(const struct device *dev, const uint8_t type,
@@ -281,8 +291,224 @@ static size_t history_count = 0;
 /* ========================================================================= */
 static volatile bool wifi_connected = false;
 static volatile bool wifi_has_ip = false;
+static char wifi_ip_str[NET_IPV4_ADDR_LEN] = "";
 static struct net_mgmt_event_callback wifi_cb;
 static struct net_mgmt_event_callback ipv4_cb;
+
+/* ========================================================================= */
+/* 1.14" ST7789V LCD Display (240x136 RGB565)                                */
+/* ========================================================================= */
+#define LCD_W        240
+#define LCD_H        136
+#define LCD_STRIP_H  17 /* 136 / 17 = 8 strips -> only ~8 KB RAM buffer */
+
+static const struct device *const display_dev = DEVICE_DT_GET_OR_NULL(DT_CHOSEN(zephyr_display));
+static const struct gpio_dt_spec bl_spec = GPIO_DT_SPEC_GET_OR(DT_ALIAS(lcd_bl), gpios, {0});
+static K_MUTEX_DEFINE(lcd_mutex);
+static uint16_t lcd_strip_buf[LCD_W * LCD_STRIP_H];
+static bool lcd_ready = false;
+
+static inline uint16_t rgb565(uint8_t r5, uint8_t g6, uint8_t b5)
+{
+	uint16_t c = ((r5 & 0x1F) << 11) | ((g6 & 0x3F) << 5) | (b5 & 0x1F);
+	return sys_cpu_to_be16(c);
+}
+
+/* Standard 5x7 ASCII font (0x20..0x7E), 5 columns per character, LSB = top */
+static const uint8_t font5x7[95][5] = {
+	{0x00,0x00,0x00,0x00,0x00}, /*   */ {0x00,0x00,0x5F,0x00,0x00}, /* ! */
+	{0x00,0x07,0x00,0x07,0x00}, /* " */ {0x14,0x7F,0x14,0x7F,0x14}, /* # */
+	{0x24,0x2A,0x7F,0x2A,0x12}, /* $ */ {0x23,0x13,0x08,0x64,0x62}, /* % */
+	{0x36,0x49,0x55,0x22,0x50}, /* & */ {0x00,0x05,0x03,0x00,0x00}, /* ' */
+	{0x00,0x1C,0x22,0x41,0x00}, /* ( */ {0x00,0x41,0x22,0x1C,0x00}, /* ) */
+	{0x14,0x08,0x3E,0x08,0x14}, /* * */ {0x08,0x08,0x3E,0x08,0x08}, /* + */
+	{0x00,0x50,0x30,0x00,0x00}, /* , */ {0x08,0x08,0x08,0x08,0x08}, /* - */
+	{0x00,0x60,0x60,0x00,0x00}, /* . */ {0x20,0x10,0x08,0x04,0x02}, /* / */
+	{0x3E,0x51,0x49,0x45,0x3E}, /* 0 */ {0x00,0x42,0x7F,0x40,0x00}, /* 1 */
+	{0x42,0x61,0x51,0x49,0x46}, /* 2 */ {0x21,0x41,0x45,0x4B,0x31}, /* 3 */
+	{0x18,0x14,0x12,0x7F,0x10}, /* 4 */ {0x27,0x45,0x45,0x45,0x39}, /* 5 */
+	{0x3C,0x4A,0x49,0x49,0x30}, /* 6 */ {0x01,0x71,0x09,0x05,0x03}, /* 7 */
+	{0x36,0x49,0x49,0x49,0x36}, /* 8 */ {0x06,0x49,0x49,0x29,0x1E}, /* 9 */
+	{0x00,0x36,0x36,0x00,0x00}, /* : */ {0x00,0x56,0x36,0x00,0x00}, /* ; */
+	{0x08,0x14,0x22,0x41,0x00}, /* < */ {0x14,0x14,0x14,0x14,0x14}, /* = */
+	{0x00,0x41,0x22,0x14,0x08}, /* > */ {0x02,0x01,0x51,0x09,0x06}, /* ? */
+	{0x32,0x49,0x79,0x41,0x3E}, /* @ */ {0x7E,0x11,0x11,0x11,0x7E}, /* A */
+	{0x7F,0x49,0x49,0x49,0x36}, /* B */ {0x3E,0x41,0x41,0x41,0x22}, /* C */
+	{0x7F,0x41,0x41,0x22,0x1C}, /* D */ {0x7F,0x49,0x49,0x49,0x41}, /* E */
+	{0x7F,0x09,0x09,0x09,0x01}, /* F */ {0x3E,0x41,0x49,0x49,0x7A}, /* G */
+	{0x7F,0x08,0x08,0x08,0x7F}, /* H */ {0x00,0x41,0x7F,0x41,0x00}, /* I */
+	{0x20,0x40,0x41,0x3F,0x01}, /* J */ {0x7F,0x08,0x14,0x22,0x41}, /* K */
+	{0x7F,0x40,0x40,0x40,0x40}, /* L */ {0x7F,0x02,0x0C,0x02,0x7F}, /* M */
+	{0x7F,0x04,0x08,0x10,0x7F}, /* N */ {0x3E,0x41,0x41,0x41,0x3E}, /* O */
+	{0x7F,0x09,0x09,0x09,0x06}, /* P */ {0x3E,0x41,0x51,0x21,0x5E}, /* Q */
+	{0x7F,0x09,0x19,0x29,0x46}, /* R */ {0x46,0x49,0x49,0x49,0x31}, /* S */
+	{0x01,0x01,0x7F,0x01,0x01}, /* T */ {0x3F,0x40,0x40,0x40,0x3F}, /* U */
+	{0x1F,0x20,0x40,0x20,0x1F}, /* V */ {0x3F,0x40,0x38,0x40,0x3F}, /* W */
+	{0x63,0x14,0x08,0x14,0x63}, /* X */ {0x07,0x08,0x70,0x08,0x07}, /* Y */
+	{0x61,0x51,0x49,0x45,0x43}, /* Z */ {0x00,0x7F,0x41,0x41,0x00}, /* [ */
+	{0x02,0x04,0x08,0x10,0x20}, /* \ */ {0x00,0x41,0x41,0x7F,0x00}, /* ] */
+	{0x04,0x02,0x01,0x02,0x04}, /* ^ */ {0x40,0x40,0x40,0x40,0x40}, /* _ */
+	{0x00,0x01,0x02,0x04,0x00}, /* ` */ {0x20,0x54,0x54,0x54,0x78}, /* a */
+	{0x7F,0x48,0x44,0x44,0x38}, /* b */ {0x38,0x44,0x44,0x44,0x20}, /* c */
+	{0x38,0x44,0x44,0x48,0x7F}, /* d */ {0x38,0x54,0x54,0x54,0x18}, /* e */
+	{0x08,0x7E,0x09,0x01,0x02}, /* f */ {0x0C,0x52,0x52,0x52,0x3E}, /* g */
+	{0x7F,0x08,0x04,0x04,0x78}, /* h */ {0x00,0x44,0x7D,0x40,0x00}, /* i */
+	{0x20,0x40,0x44,0x3D,0x00}, /* j */ {0x7F,0x10,0x28,0x44,0x00}, /* k */
+	{0x00,0x41,0x7F,0x40,0x00}, /* l */ {0x7C,0x04,0x18,0x04,0x78}, /* m */
+	{0x7C,0x08,0x04,0x04,0x78}, /* n */ {0x38,0x44,0x44,0x44,0x38}, /* o */
+	{0x7C,0x14,0x14,0x14,0x08}, /* p */ {0x08,0x14,0x14,0x18,0x7C}, /* q */
+	{0x7C,0x08,0x04,0x04,0x08}, /* r */ {0x48,0x54,0x54,0x54,0x20}, /* s */
+	{0x04,0x3F,0x44,0x40,0x20}, /* t */ {0x3C,0x40,0x40,0x20,0x7C}, /* u */
+	{0x1C,0x20,0x40,0x20,0x1C}, /* v */ {0x3C,0x40,0x30,0x40,0x3C}, /* w */
+	{0x44,0x28,0x10,0x28,0x44}, /* x */ {0x0C,0x50,0x50,0x50,0x3C}, /* y */
+	{0x44,0x64,0x54,0x4C,0x44}, /* z */ {0x00,0x08,0x36,0x41,0x00}, /* { */
+	{0x00,0x00,0x7F,0x00,0x00}, /* | */ {0x00,0x41,0x36,0x08,0x00}, /* } */
+	{0x08,0x04,0x08,0x10,0x08}, /* ~ */
+};
+
+static void strip_draw_text(int strip_y0, int x, int y, const char *str,
+			    uint16_t color, int scale)
+{
+	int pitch = 5 * scale + 1;
+
+	while (*str && x < LCD_W) {
+		unsigned char ch = (unsigned char)*str++;
+		if (ch < 0x20 || ch > 0x7E) {
+			ch = '?';
+		}
+		const uint8_t *glyph = font5x7[ch - 0x20];
+
+		for (int col = 0; col < 5; col++) {
+			uint8_t bits = glyph[col];
+			for (int row = 0; row < 7; row++) {
+				if ((bits >> row) & 1) {
+					for (int sy = 0; sy < scale; sy++) {
+						int py = y + row * scale + sy;
+						if (py < strip_y0 || py >= strip_y0 + LCD_STRIP_H) {
+							continue;
+						}
+						for (int sx = 0; sx < scale; sx++) {
+							int px = x + col * scale + sx;
+							if (px >= 0 && px < LCD_W) {
+								lcd_strip_buf[(py - strip_y0) * LCD_W + px] = color;
+							}
+						}
+					}
+				}
+			}
+		}
+		x += pitch;
+	}
+}
+
+static void strip_fill_rect(int strip_y0, int x, int y, int w, int h, uint16_t color)
+{
+	for (int py = y; py < y + h; py++) {
+		if (py < strip_y0 || py >= strip_y0 + LCD_STRIP_H) {
+			continue;
+		}
+		for (int px = x; px < x + w; px++) {
+			if (px >= 0 && px < LCD_W) {
+				lcd_strip_buf[(py - strip_y0) * LCD_W + px] = color;
+			}
+		}
+	}
+}
+
+static void lcd_update(void)
+{
+	if (!lcd_ready) {
+		return;
+	}
+
+	char url_line[48];
+	char hid_line[48];
+	char last_line[48] = "Last: (waiting for scan)";
+	bool has_ip_local;
+	uint32_t scans_local;
+
+	k_mutex_lock(&history_mutex, K_FOREVER);
+	has_ip_local = wifi_has_ip && (wifi_ip_str[0] != '\0');
+	scans_local = total_scan_count;
+	if (has_ip_local) {
+		snprintf(url_line, sizeof(url_line), "http://%s/", wifi_ip_str);
+	} else if (wifi_connected) {
+		snprintf(url_line, sizeof(url_line), "Waiting for DHCP IP...");
+	} else {
+		snprintf(url_line, sizeof(url_line), "Connecting to Wi-Fi...");
+	}
+	if (history_count > 0) {
+		snprintf(last_line, sizeof(last_line), "Last: %.30s", scan_history[0].data);
+	}
+	k_mutex_unlock(&history_mutex);
+
+	snprintf(hid_line, sizeof(hid_line), "HID: %s  |  Scans: %u",
+		 kb_ready ? "READY" : "WAITING", scans_local);
+
+	uint16_t bg      = rgb565(2, 4, 3);
+	uint16_t hdr_bg  = rgb565(3, 12, 7);
+	uint16_t cyan    = rgb565(10, 52, 31);
+	uint16_t green   = rgb565(8, 56, 10);
+	uint16_t yellow  = rgb565(30, 50, 5);
+	uint16_t white   = rgb565(31, 63, 31);
+	uint16_t muted   = rgb565(16, 32, 16);
+	uint16_t line_c  = rgb565(6, 16, 8);
+
+	int url_scale = (strlen(url_line) <= 21) ? 2 : 1;
+	int url_y = (url_scale == 2) ? 48 : 52;
+
+	k_mutex_lock(&lcd_mutex, K_FOREVER);
+
+	struct display_buffer_descriptor desc = {
+		.buf_size = sizeof(lcd_strip_buf),
+		.width = LCD_W,
+		.height = LCD_STRIP_H,
+		.pitch = LCD_W,
+		.frame_incomplete = true,
+	};
+
+	for (int y0 = 0; y0 < LCD_H; y0 += LCD_STRIP_H) {
+		for (int i = 0; i < LCD_W * LCD_STRIP_H; i++) {
+			lcd_strip_buf[i] = bg;
+		}
+
+		strip_fill_rect(y0, 0, 0, LCD_W, 24, hdr_bg);
+		strip_fill_rect(y0, 0, 24, LCD_W, 1, line_c);
+		strip_draw_text(y0, 8, 5, "USB HID BARCODE", cyan, 2);
+
+		strip_draw_text(y0, 8, 33, "Web Scanner URL:", muted, 1);
+		strip_draw_text(y0, 8, url_y, url_line,
+				has_ip_local ? green : yellow, url_scale);
+
+		strip_fill_rect(y0, 0, 80, LCD_W, 1, line_c);
+		strip_draw_text(y0, 8, 90, hid_line,
+				kb_ready ? green : yellow, 1);
+		strip_draw_text(y0, 8, 110, last_line, white, 1);
+
+		desc.frame_incomplete = (y0 + LCD_STRIP_H < LCD_H);
+		display_write(display_dev, 0, y0, &desc, lcd_strip_buf);
+	}
+
+	k_mutex_unlock(&lcd_mutex);
+}
+
+static void lcd_init(void)
+{
+	if (!display_dev || !device_is_ready(display_dev)) {
+		printk("[LCD] Display device not ready\n");
+		return;
+	}
+
+	lcd_ready = true;
+	lcd_update();
+	display_blanking_off(display_dev);
+
+	if (bl_spec.port && device_is_ready(bl_spec.port)) {
+		gpio_pin_configure_dt(&bl_spec, GPIO_OUTPUT_ACTIVE);
+		gpio_pin_set_dt(&bl_spec, 1);
+	}
+	printk("[LCD] ST7789V 240x136 initialized\n");
+}
 
 /* ========================================================================= */
 /* Embedded HTML5 / CSS / JS Webpage                                         */
@@ -400,7 +626,7 @@ static const char HTTP_HTML_PAGE[] =
 "</table></div></div>"
 
 "<script>"
-"let beepOn=true,lastImg=null,lastFile='upload.png',zxingPromise=null;"
+"let beepOn=true,lastRawFile=null,lastFile='upload.png';"
 "const dropZone=document.getElementById('dropZone'),fileInput=document.getElementById('fileInput');"
 "const previewWrap=document.getElementById('previewWrap'),previewImg=document.getElementById('previewImg');"
 "const decodeStatus=document.getElementById('decodeStatus'),ackBox=document.getElementById('ackBox');"
@@ -422,35 +648,7 @@ static const char HTTP_HTML_PAGE[] =
 
 "function esc(s){return String(s).replace(/[&<>\"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',\"'\":'&#39;'}[c]));}"
 
-"function loadZxing(){"
-"if(window.ZXing)return Promise.resolve(window.ZXing);"
-"if(zxingPromise)return zxingPromise;"
-"zxingPromise=new Promise((res,rej)=>{"
-"const sc=document.createElement('script');"
-"sc.src='https://cdn.jsdelivr.net/npm/@zxing/library@0.21.3/umd/index.min.js';"
-"sc.onload=()=>res(window.ZXing);sc.onerror=()=>rej(new Error('ZXing CDN unavailable'));"
-"document.head.appendChild(sc);});return zxingPromise;}"
-
-"async function decodeWithNative(img){"
-"if(!('BarcodeDetector' in window))return null;"
-"try{const fmts=await BarcodeDetector.getSupportedFormats();"
-"const det=new BarcodeDetector({formats:fmts});"
-"const res=await det.detect(img);"
-"if(res&&res.length>0)return{format:res[0].format||'unknown',data:res[0].rawValue};"
-"}catch(e){console.warn('BarcodeDetector failed:',e);}return null;}"
-
-"async function decodeWithZxing(img){"
-"const ZX=await loadZxing();"
-"const reader=new ZX.BrowserMultiFormatReader();"
-"const res=await reader.decodeFromImageElement(img);"
-"const fmtMap={0:'aztec',1:'codabar',2:'code_39',3:'code_93',4:'code_128',5:'data_matrix',6:'ean_8',7:'ean_13',8:'itf',10:'pdf417',11:'qr_code',14:'upc_a',15:'upc_e'};"
-"return{format:fmtMap[res.getBarcodeFormat()]||'barcode',data:res.getText()};}"
-
-"async function sendScanToEsp(format,data,filename){"
-"decodeStatus.textContent='Typing via USB HID & waiting for ACK...';"
-"const resp=await fetch('/api/scan',{method:'POST',headers:{'Content-Type':'application/json'},"
-"body:JSON.stringify({format,data,filename})});"
-"const ack=await resp.json();"
+"function showAck(resp,ack){"
 "if(resp.ok&&ack.ack){"
 "playScannerBeep(true);"
 "ackBox.className='ack-box ok';"
@@ -458,18 +656,23 @@ static const char HTTP_HTML_PAGE[] =
 "+'<div><span class=\"fmt\">'+esc(ack.format)+'</span></div>'"
 "+'<div class=\"mono\" style=\"margin:8px 0\">'+esc(ack.data)+'</div>'"
 "+'<div class=\"muted mono\">ACK: '+esc(JSON.stringify(ack))+'</div>';"
-"decodeStatus.textContent=ack.hid_sent?'Typed via USB HID + ACK!':'ACK received (USB HID not ready)';"
+"decodeStatus.textContent=ack.hid_sent?'Decoded on ESP32 & Typed via USB HID!':'Decoded on ESP32 (USB HID not ready)';"
 "refreshHistory();"
-"}else{throw new Error(ack.error||'ESP32 rejected scan');}}"
+"}else{throw new Error(ack.error||'ESP32 decode failed');}}"
 
-"async function processImage(img,filename){"
+"async function sendScanToEsp(format,data,filename){"
+"decodeStatus.textContent='Typing via USB HID & waiting for ACK...';"
+"const resp=await fetch('/api/scan',{method:'POST',headers:{'Content-Type':'application/json'},"
+"body:JSON.stringify({format,data,filename})});"
+"showAck(resp,await resp.json());}"
+
+"async function processImage(file,filename){"
 "previewWrap.classList.add('scanning');"
-"decodeStatus.textContent='Scanning image...';"
+"decodeStatus.textContent='Uploading raw image & decoding on ESP32-S3...';"
 "try{"
-"let decoded=await decodeWithNative(img);"
-"if(!decoded){decodeStatus.textContent='Trying fallback decoder...';decoded=await decodeWithZxing(img);}"
-"if(!decoded||!decoded.data)throw new Error('No barcode or QR code found in image');"
-"await sendScanToEsp(decoded.format,decoded.data,filename);"
+"const resp=await fetch('/api/decode',{method:'POST',"
+"headers:{'Content-Type':'application/octet-stream','X-Filename':filename},body:file});"
+"showAck(resp,await resp.json());"
 "}catch(err){"
 "playScannerBeep(false);"
 "ackBox.className='ack-box err';"
@@ -480,8 +683,9 @@ static const char HTTP_HTML_PAGE[] =
 "function handleFile(file){"
 "if(!file||!file.type.startsWith('image/'))return;"
 "lastFile=file.name||'pasted.png';"
+"lastRawFile=file;"
 "const url=URL.createObjectURL(file);"
-"previewImg.onload=()=>{URL.revokeObjectURL(url);lastImg=previewImg;rescanBtn.style.display='inline-block';processImage(previewImg,lastFile);};"
+"previewImg.onload=()=>{URL.revokeObjectURL(url);rescanBtn.style.display='inline-block';processImage(lastRawFile,lastFile);};"
 "previewImg.src=url;previewWrap.style.display='block';}"
 
 "dropZone.onclick=()=>fileInput.click();"
@@ -490,7 +694,7 @@ static const char HTTP_HTML_PAGE[] =
 "dropZone.ondragleave=()=>dropZone.classList.remove('drag');"
 "dropZone.ondrop=e=>{e.preventDefault();dropZone.classList.remove('drag');if(e.dataTransfer.files[0])handleFile(e.dataTransfer.files[0]);};"
 "window.onpaste=e=>{const items=(e.clipboardData||{}).items||[];for(const it of items){if(it.type.startsWith('image/')){handleFile(it.getAsFile());break;}}};"
-"rescanBtn.onclick=()=>{if(lastImg)processImage(lastImg,lastFile);};"
+"rescanBtn.onclick=()=>{if(lastRawFile)processImage(lastRawFile,lastFile);};"
 
 "document.getElementById('manualForm').onsubmit=async e=>{"
 "e.preventDefault();"
@@ -615,31 +819,49 @@ static const struct json_obj_descr scan_req_descr[] = {
 	JSON_OBJ_DESCR_PRIM(struct scan_request_json, filename, JSON_TOK_STRING),
 };
 
-static void handle_post_scan(int client_fd, char *body, size_t body_len)
+static void parse_header_str(const char *headers, size_t header_len,
+			     const char *name, char *out, size_t out_len,
+			     const char *fallback)
 {
-	struct scan_request_json req = { 0 };
-	int parsed = json_obj_parse(body, body_len, scan_req_descr,
-				    ARRAY_SIZE(scan_req_descr), &req);
+	size_t nlen = strlen(name);
 
-	if (parsed < 0 || !req.data || req.data[0] == '\0') {
-		const char *err = "{\"ack\":false,\"error\":\"Missing barcode data\"}";
-		send_http_response(client_fd, "400 Bad Request", "application/json",
-				   err, strlen(err));
-		return;
+	for (size_t i = 0; i + nlen < header_len; i++) {
+		if ((i == 0 || headers[i - 1] == '\n') &&
+		    strncasecmp(headers + i, name, nlen) == 0) {
+			const char *val = headers + i + nlen;
+
+			while (*val == ' ' || *val == '\t') {
+				val++;
+			}
+			size_t j = 0;
+
+			while (val[j] != '\r' && val[j] != '\n' && val[j] != '\0' &&
+			       j + 1 < out_len) {
+				out[j] = val[j];
+				j++;
+			}
+			out[j] = '\0';
+			if (j > 0) {
+				return;
+			}
+		}
 	}
+	snprintf(out, out_len, "%s", fallback);
+}
 
-	const char *fmt = (req.format && req.format[0]) ? req.format : "unknown";
-	const char *fname = (req.filename && req.filename[0]) ? req.filename : "upload";
-
+static void process_decoded_scan(int client_fd, const char *fmt,
+				 const char *data, const char *fname)
+{
 	/* Type the barcode + Enter to the PC via USB HID Keyboard */
-	bool hid_ok = hid_type_barcode(req.data, true);
+	bool hid_ok = hid_type_barcode(data, true);
 
 	scan_record_t rec;
+
 	memset(&rec, 0, sizeof(rec));
 	rec.timestamp_ms = k_uptime_get();
 	rec.hid_sent = hid_ok;
 	strncpy(rec.format, fmt, sizeof(rec.format) - 1);
-	strncpy(rec.data, req.data, sizeof(rec.data) - 1);
+	strncpy(rec.data, data, sizeof(rec.data) - 1);
 	strncpy(rec.filename, fname, sizeof(rec.filename) - 1);
 
 	k_mutex_lock(&history_mutex, K_FOREVER);
@@ -647,6 +869,7 @@ static void handle_post_scan(int client_fd, char *body, size_t body_len)
 	rec.scan_id = total_scan_count;
 
 	size_t move_cnt = (history_count < MAX_SCAN_HISTORY) ? history_count : (MAX_SCAN_HISTORY - 1);
+
 	if (move_cnt > 0) {
 		memmove(&scan_history[1], &scan_history[0], move_cnt * sizeof(scan_record_t));
 	}
@@ -659,9 +882,11 @@ static void handle_post_scan(int client_fd, char *body, size_t body_len)
 	printk("\n[SCANNER ACK #%u] Format: %s | HID: %s | File: %s\n",
 	       rec.scan_id, rec.format, hid_ok ? "TYPED" : "NOT_READY", rec.filename);
 	printk("BARCODE:%s\n", rec.data);
+	lcd_update();
 
 	char esc_fmt[MAX_FORMAT_LEN * 2];
 	char esc_data[MAX_DATA_LEN * 2];
+
 	escape_json_str(esc_fmt, sizeof(esc_fmt), rec.format);
 	escape_json_str(esc_data, sizeof(esc_data), rec.data);
 
@@ -678,9 +903,29 @@ static void handle_post_scan(int client_fd, char *body, size_t body_len)
 		send_http_response(client_fd, "200 OK", "application/json", resp, (size_t)rlen);
 	} else {
 		const char *err = "{\"ack\":false,\"error\":\"Response buffer overflow\"}";
+
 		send_http_response(client_fd, "500 Internal Server Error", "application/json",
 				   err, strlen(err));
 	}
+}
+
+static void handle_post_scan(int client_fd, char *body, size_t body_len)
+{
+	struct scan_request_json req = { 0 };
+	int parsed = json_obj_parse(body, body_len, scan_req_descr,
+				    ARRAY_SIZE(scan_req_descr), &req);
+
+	if (parsed < 0 || !req.data || req.data[0] == '\0') {
+		const char *err = "{\"ack\":false,\"error\":\"Missing barcode data\"}";
+		send_http_response(client_fd, "400 Bad Request", "application/json",
+				   err, strlen(err));
+		return;
+	}
+
+	const char *fmt = (req.format && req.format[0]) ? req.format : "unknown";
+	const char *fname = (req.filename && req.filename[0]) ? req.filename : "upload";
+
+	process_decoded_scan(client_fd, fmt, req.data, fname);
 }
 
 static void handle_get_history(int client_fd)
@@ -730,6 +975,10 @@ static void handle_http_client(int client_fd)
 	size_t total_rx = 0;
 	char *header_end = NULL;
 
+	struct timeval tv = { .tv_sec = 10, .tv_usec = 0 };
+
+	(void)zsock_setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
 	while (total_rx < sizeof(rx_buf) - 1) {
 		int rlen = zsock_recv(client_fd, rx_buf + total_rx,
 				      sizeof(rx_buf) - 1 - total_rx, 0);
@@ -745,6 +994,7 @@ static void handle_http_client(int client_fd)
 	}
 
 	if (header_end == NULL) {
+		printk("[HTTP] Incomplete/timed-out request headers (%zu bytes)\n", total_rx);
 		zsock_close(client_fd);
 		return;
 	}
@@ -753,6 +1003,94 @@ static void handle_http_client(int client_fd)
 	int content_len = parse_content_length(rx_buf, header_len);
 	if (content_len < 0) {
 		content_len = 0;
+	}
+
+	if (strncmp(rx_buf, "POST /api/decode", 16) == 0) {
+		printk("[HTTP] POST /api/decode (Content-Length=%d)\n", content_len);
+		if (content_len <= 0) {
+			const char *err = "{\"ack\":false,\"error\":\"Empty image upload\"}";
+
+			send_http_response(client_fd, "400 Bad Request", "application/json",
+					   err, strlen(err));
+			zsock_close(client_fd);
+			return;
+		}
+		if ((size_t)content_len > MAX_IMAGE_UPLOAD_SIZE) {
+			const char *err = "{\"ack\":false,\"error\":\"Image exceeds 512 KB limit\"}";
+
+			send_http_response(client_fd, "413 Payload Too Large", "application/json",
+					   err, strlen(err));
+			zsock_close(client_fd);
+			return;
+		}
+
+		uint8_t *img_buf = psram_malloc((size_t)content_len);
+
+		if (!img_buf) {
+			printk("[HTTP] /api/decode: psram_malloc(%d) failed!\n", content_len);
+			const char *err = "{\"ack\":false,\"error\":\"ESP32 out of PSRAM\"}";
+
+			send_http_response(client_fd, "503 Service Unavailable", "application/json",
+					   err, strlen(err));
+			zsock_close(client_fd);
+			return;
+		}
+
+		size_t already = (total_rx > header_len) ? (total_rx - header_len) : 0;
+
+		if (already > (size_t)content_len) {
+			already = (size_t)content_len;
+		}
+		if (already > 0) {
+			memcpy(img_buf, rx_buf + header_len, already);
+		}
+
+		size_t received = already;
+
+		while (received < (size_t)content_len) {
+			int rlen = zsock_recv(client_fd, img_buf + received,
+					      (size_t)content_len - received, 0);
+			if (rlen <= 0) {
+				printk("[HTTP] /api/decode: recv stopped at %zu/%d (rlen=%d, errno=%d)\n",
+				       received, content_len, rlen, errno);
+				break;
+			}
+			received += (size_t)rlen;
+		}
+
+		printk("[HTTP] /api/decode: received %zu/%d bytes\n", received, content_len);
+
+		char fname[MAX_FILENAME_LEN];
+		char fmt[MAX_FORMAT_LEN] = { 0 };
+		char data[MAX_DATA_LEN] = { 0 };
+		char dec_err[128] = { 0 };
+
+		parse_header_str(rx_buf, header_len, "x-filename:", fname, sizeof(fname), "upload");
+
+		bool ok = barcode_decode_image(img_buf, received,
+					       fmt, sizeof(fmt),
+					       data, sizeof(data),
+					       dec_err, sizeof(dec_err));
+
+		psram_free(img_buf);
+
+		if (ok) {
+			printk("[HTTP] /api/decode: success (%s: %s)\n", fmt, data);
+			process_decoded_scan(client_fd, fmt, data, fname);
+		} else {
+			printk("[HTTP] /api/decode: failed (%s)\n", dec_err);
+			char esc_err[256];
+			char err_json[320];
+
+			escape_json_str(esc_err, sizeof(esc_err),
+					dec_err[0] ? dec_err : "Decode failed");
+			snprintf(err_json, sizeof(err_json),
+				 "{\"ack\":false,\"error\":\"%s\"}", esc_err);
+			send_http_response(client_fd, "422 Unprocessable Entity",
+					   "application/json", err_json, strlen(err_json));
+		}
+		zsock_close(client_fd);
+		return;
 	}
 
 	size_t needed = header_len + (size_t)content_len;
@@ -812,10 +1150,13 @@ static void handle_wifi_mgmt_event(struct net_mgmt_event_callback *cb,
 		if (status->status == 0) {
 			printk("[Wi-Fi] Connected to %s\n", CONFIG_APP_WIFI_SSID);
 			wifi_connected = true;
+			lcd_update();
 		} else {
 			printk("[Wi-Fi] Connection failed (%d), retrying...\n", status->status);
 			wifi_connected = false;
 			wifi_has_ip = false;
+			wifi_ip_str[0] = '\0';
+			lcd_update();
 		}
 		break;
 	}
@@ -823,6 +1164,8 @@ static void handle_wifi_mgmt_event(struct net_mgmt_event_callback *cb,
 		printk("[Wi-Fi] Disconnected, auto-reconnect active...\n");
 		wifi_connected = false;
 		wifi_has_ip = false;
+		wifi_ip_str[0] = '\0';
+		lcd_update();
 		break;
 	case NET_EVENT_IPV4_ADDR_ADD: {
 		struct net_if_config *cfg = net_if_get_config(iface);
@@ -835,11 +1178,14 @@ static void handle_wifi_mgmt_event(struct net_mgmt_event_callback *cb,
 				net_addr_ntop(AF_INET,
 					      &cfg->ip.ipv4->unicast[i].ipv4.address.in_addr,
 					      buf, sizeof(buf));
+				strncpy(wifi_ip_str, buf, sizeof(wifi_ip_str) - 1);
+				wifi_ip_str[sizeof(wifi_ip_str) - 1] = '\0';
 				printk("\n======================================================\n");
 				printk(">>> ESP32-S3-GEEK USB HID Barcode Scanner is LIVE! <<<\n");
 				printk(">>> Open browser at: http://%s/ <<<\n", buf);
 				printk("======================================================\n\n");
 				wifi_has_ip = true;
+				lcd_update();
 				break;
 			}
 		}
@@ -847,6 +1193,8 @@ static void handle_wifi_mgmt_event(struct net_mgmt_event_callback *cb,
 	}
 	case NET_EVENT_IPV4_ADDR_DEL:
 		wifi_has_ip = false;
+		wifi_ip_str[0] = '\0';
+		lcd_update();
 		break;
 	default:
 		break;
@@ -940,6 +1288,8 @@ int main(void)
 	printk("\n======================================================\n");
 	printk("Waveshare ESP32-S3-GEEK: USB HID Barcode Scanner (%s)\n", SCANNER_ID);
 	printk("======================================================\n");
+
+	lcd_init();
 
 	/* 2. Start Wi-Fi Station & HTTP Server */
 	net_mgmt_init_event_callback(&wifi_cb, handle_wifi_mgmt_event,

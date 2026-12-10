@@ -10,4 +10,14 @@ project(esp32s3_geek_fake_barcode)
 
 include(${ZEPHYR_BASE}/samples/subsys/usb/common/common.cmake)
 
-target_sources(app PRIVATE src/main.c)
+target_sources(app PRIVATE
+  src/main.c
+  src/psram_alloc.c
+  src/stb_image_impl.c
+  src/barcode1d.c
+  src/barcode_decoder.c
+  src/quirc/quirc.c
+  src/quirc/decode.c
+  src/quirc/identify.c
+  src/quirc/version_db.c
+)
