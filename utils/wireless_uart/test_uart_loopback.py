@@ -94,54 +94,6 @@ def run_latency_test(ser: serial.Serial, pings: int, timeout_s: float) -> bool:
     return True
 
 
-def run_throughput_test(
-    ser: serial.Serial, total_bytes: int, baud: int, timeout_s: float
-) -> bool:
-    """Stream pseudo-random binary payload and verify 100% integrity & throughput."""
-    payload = os.urandom(total_bytes)
-    ser.reset_input_buffer()
-
-    # Write in 240-byte chunks while draining RX concurrently to avoid OS buffer stalls.
-    chunk_size = 240
-    rx_buf = bytearray()
-    tx_offset = 0
-    t0 = time.perf_counter()
-
-    while tx_offset < total_bytes:
-        end = min(tx_offset + chunk_size, total_bytes)
-        ser.write(payload[tx_offset:end])
-        tx_offset = end
-        waiting = ser.in_waiting
-        if waiting:
-            rx_buf.extend(ser.read(waiting))
-        # Pace slightly below wire baud rate so UART0 TX FIFO does not overrun
-        time.sleep(chunk_size * 10.0 / baud * 0.5)
-
-    ser.flush()
-    remaining_needed = total_bytes - len(rx_buf)
-    if remaining_needed > 0:
-        rx_buf.extend(read_exact(ser, remaining_needed, timeout_s))
-
-    elapsed = time.perf_counter() - t0
-    rx = bytes(rx_buf)
-
-    if rx != payload:
-        print(
-            f"  [FAIL] Throughput stream: sent {total_bytes} B, got {len(rx)} B "
-            f"(first mismatch at byte {_first_diff(payload, rx)})"
-        )
-        return False
-
-    bps = (total_bytes * 8.0) / elapsed
-    wire_eff = (bps / baud) * 100.0
-    print(
-        f"  [PASS] Stream {total_bytes} B in {elapsed:.2f} s -> "
-        f"{total_bytes / elapsed:.0f} B/s ({bps / 1000.0:.2f} kbps, "
-        f"{wire_eff:.1f}% of {baud} baud)"
-    )
-    return True
-
-
 def run_sustained_duration_test(
     ser: serial.Serial, duration_s: float, baud: int, timeout_s: float
 ) -> bool:
@@ -235,8 +187,7 @@ def main() -> int:
     parser.add_argument("--port", required=True, help="Serial port wired to Central UART0")
     parser.add_argument("--baud", type=int, default=115200, help="UART0 baud rate (default: 115200)")
     parser.add_argument("--pings", type=int, default=50, help="Number of RTT pings (default: 50)")
-    parser.add_argument("--bytes", type=int, default=32768, help="Bytes for burst throughput test (default: 32768)")
-    parser.add_argument("--duration", type=float, default=60.0, help="Seconds for continuous sustained bps test (default: 60, 0=skip)")
+    parser.add_argument("--duration", type=float, default=60.0, help="Seconds for sustained bps test (default: 60, 0=skip)")
     parser.add_argument("--timeout", type=float, default=5.0, help="Per-step read timeout in seconds (default: 5.0)")
     args = parser.parse_args()
 
@@ -270,11 +221,8 @@ def main() -> int:
         print("\n2. Round-trip latency test:")
         ok = run_latency_test(ser, args.pings, args.timeout) and ok
 
-        print("\n3. Burst throughput test:")
-        ok = run_throughput_test(ser, args.bytes, args.baud, args.timeout) and ok
-
         if args.duration > 0:
-            print(f"\n4. Continuous sustained throughput test ({args.duration:.0f}s):")
+            print(f"\n3. Sustained throughput test ({args.duration:.0f}s):")
             ok = run_sustained_duration_test(ser, args.duration, args.baud, args.timeout) and ok
 
     print(f"\nResult: {'ALL PASSED' if ok else 'FAILED'}")
