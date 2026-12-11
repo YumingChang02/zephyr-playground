@@ -83,6 +83,20 @@ static void wifi_mgmt_event_handler(struct net_mgmt_event_callback *cb,
 	}
 }
 
+static void send_all(int client, const char *buf, size_t len)
+{
+	size_t sent = 0;
+
+	while (sent < len) {
+		ssize_t n = zsock_send(client, buf + sent, len - sent, 0);
+
+		if (n <= 0) {
+			break;
+		}
+		sent += (size_t)n;
+	}
+}
+
 static void send_http_response(int client, const char *status, const char *content_type,
 			       const char *body)
 {
@@ -96,10 +110,10 @@ static void send_http_response(int client, const char *status, const char *conte
 			       status, content_type, body_len);
 
 	if (hdr_len > 0) {
-		zsock_send(client, hdr, (size_t)hdr_len, 0);
+		send_all(client, hdr, (size_t)hdr_len);
 	}
 	if (body_len > 0) {
-		zsock_send(client, body, body_len, 0);
+		send_all(client, body, body_len);
 	}
 }
 
@@ -154,7 +168,7 @@ static void handle_get_index(int client)
 	struct app_config_data cfg;
 	struct ble_uart_status ble;
 	struct uart_bridge_stats ustats;
-	static char html[2560];
+	static char html[4096];
 
 	app_config_get(&cfg);
 	ble_uart_get_status(&ble);
