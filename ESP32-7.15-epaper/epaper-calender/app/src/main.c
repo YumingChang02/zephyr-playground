@@ -29,7 +29,7 @@ static rtc_disp_state_t rtc_state;
 static const struct gpio_dt_spec led_g = GPIO_DT_SPEC_GET(DT_ALIAS(led_green), gpios);
 static const struct gpio_dt_spec led_b = GPIO_DT_SPEC_GET(DT_ALIAS(led_blue), gpios);
 
-static uint32_t compute_display_crc(const cal_schedule_t *sched, const power_status_t *pwr)
+static uint32_t compute_display_crc(const cal_schedule_t *sched)
 {
 	uint32_t crc = 0;
 	for (int d = 0; d < CAL_TOTAL_DAYS; d++) {
@@ -52,13 +52,8 @@ static uint32_t compute_display_crc(const cal_schedule_t *sched, const power_sta
 		}
 	}
 
-	uint8_t flags[4] = {
-		(uint8_t)sched->synced_from_net,
-		(uint8_t)pwr->charging,
-		(uint8_t)pwr->charge_full,
-		(uint8_t)pwr->percent, /* Quantized to 5 buckets (0/25/50/75/100) */
-	};
-	crc = crc32_ieee_update(crc, flags, sizeof(flags));
+	uint8_t sync_flag = (uint8_t)sched->synced_from_net;
+	crc = crc32_ieee_update(crc, &sync_flag, sizeof(sync_flag));
 	return crc;
 }
 
@@ -165,7 +160,7 @@ int main(void)
 
 	struct tm tmp_tm = sched.now_tm;
 	int64_t now_ep = (int64_t)mktime(&tmp_tm);
-	uint32_t cur_crc = compute_display_crc(&sched, &pwr);
+	uint32_t cur_crc = compute_display_crc(&sched);
 
 	bool cold_boot = (wake_causes == 0) || (rtc_state.magic != RTC_DISP_MAGIC);
 	bool content_changed = (cur_crc != rtc_state.last_crc);

@@ -1,0 +1,13 @@
+/ {
+	aliases {
+		lcd-bl = &lcd_bl;
+	};
+
+	lcd_backlight {
+		compatible = "gpio-leds";
+		lcd_bl: lcd_bl_0 {
+			gpios = <&gpio0 7 GPIO_ACTIVE_HIGH>;
+			label = "LCD Backlight Control";
+		};
+	};
+};

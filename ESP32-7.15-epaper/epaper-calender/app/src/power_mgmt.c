@@ -95,11 +95,25 @@ void power_mgmt_save_sched_cfg(const sched_cfg_t *cfg)
 
 static int mv_to_liion_pct(int mv)
 {
-	/* 5 discrete battery buckets: 0%, 25%, 50%, 75%, 100% */
-	if (mv >= 4050) return 100;
-	if (mv >= 3880) return 75;
-	if (mv >= 3750) return 50;
-	if (mv >= 3600) return 25;
+	static const struct {
+		int mv;
+		int pct;
+	} lut[] = {
+		{4200, 100}, {4150, 95}, {4080, 90}, {4000, 80},
+		{3930, 70},  {3870, 60}, {3820, 50}, {3790, 40},
+		{3750, 30},  {3700, 20}, {3620, 10}, {3300, 0},
+	};
+
+	if (mv >= lut[0].mv) {
+		return 100;
+	}
+	for (size_t i = 0; i < ARRAY_SIZE(lut) - 1; i++) {
+		if (mv >= lut[i + 1].mv) {
+			int dv = lut[i].mv - lut[i + 1].mv;
+			int dp = lut[i].pct - lut[i + 1].pct;
+			return lut[i + 1].pct + ((mv - lut[i + 1].mv) * dp) / dv;
+		}
+	}
 	return 0;
 }
 

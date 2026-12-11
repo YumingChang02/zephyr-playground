@@ -9,13 +9,11 @@
 #define BODY_H          (EPD_HEIGHT - STATUS_BAR_H) /* 441 */
 #define DAY_COL_W       84
 #define TIMELINE_X      (DAY_COL_W + 6)             /* 90 */
-#define TIMELINE_W      378                         /* 18h (06:00-24:00) * 21 px/hr */
+#define TIMELINE_W      378                         /* Fixed 378 px width for both 06-18 and 06-24 */
 #define TIMELINE_START_MIN 360                      /* 06:00 */
-#define TIMELINE_SPAN_MIN  1080                     /* 18 hours */
 #define LEFT_W          (TIMELINE_X + TIMELINE_W + 6) /* 474 */
 #define RIGHT_X         LEFT_W
 #define RIGHT_W         (EPD_WIDTH - LEFT_W)        /* 326 */
-#define ROW_H           (BODY_H / 7)                /* 63 (same height on left & right) */
 
 static void check_weekend_visibility(const cal_schedule_t *sched,
 				     bool *show_sat, bool *show_sun)
@@ -45,26 +43,52 @@ static bool is_day_hidden(const cal_day_t *day, bool show_sat, bool show_sun)
 	return false;
 }
 
+static bool has_evening_events(const cal_schedule_t *sched)
+{
+	for (int d = 0; d < 7; d++) {
+		const cal_day_t *day = &sched->days[d];
+		for (int e = 0; e < day->event_count; e++) {
+			if (!day->events[e].all_day && day->events[e].end_min > 1080) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
 static void draw_status_bar(const cal_schedule_t *sched,
 			    const power_status_t *pwr,
-			    const struct tm *last_changed_tm)
+			    const struct tm *last_changed_tm,
+			    bool show_evening)
 {
 	gfx_fill_rect(0, 0, EPD_WIDTH, STATUS_BAR_H, GFX_BLACK);
 
-	/* Interleaved left title: WED  (06)  12-09  (12)  SYNC:OK  (18)      (24) */
+	/* Interleaved left title: WED  (06)  MM-DD  (12)  SYNC:OK  (18)  [(24)] */
 	gfx_draw_text(18, 12, sched->days[0].wday_str, GFX_WHITE, GFX_BLACK, 2);
-	gfx_draw_text(126, 12, sched->days[0].date_str + 5, GFX_WHITE, GFX_BLACK, 2);
 
 	const char *sync_str = sched->synced_from_net ? "SYNC:OK" : "SYNC:DEMO";
 	int sync_w = (int)strlen(sync_str) * 12;
-	int sync_x = 222 + (114 - sync_w) / 2;
-	gfx_draw_text(sync_x, 12, sync_str, GFX_WHITE, GFX_BLACK, 2);
 
-	/* 06-24h timeline scale labels at bottom of title bar */
-	const char *hrs[] = {"06", "12", "18", "24"};
-	for (int i = 0; i < 4; i++) {
-		int tx = TIMELINE_X + (i * TIMELINE_W) / 3 - (i == 3 ? 12 : (i > 0 ? 6 : 0));
-		gfx_draw_text(tx, 28, hrs[i], GFX_WHITE, GFX_BLACK, 1);
+	if (show_evening) {
+		/* 06 (90), 12 (216), 18 (342), 24 (468) */
+		gfx_draw_text(126, 12, sched->days[0].date_str + 5, GFX_WHITE, GFX_BLACK, 2);
+		gfx_draw_text(222 + (114 - sync_w) / 2, 12, sync_str, GFX_WHITE, GFX_BLACK, 2);
+		const char *hrs[] = {"06", "12", "18", "24"};
+		for (int i = 0; i < 4; i++) {
+			int tx = TIMELINE_X + (i * TIMELINE_W) / 3 -
+				 (i == 3 ? 12 : (i > 0 ? 6 : 0));
+			gfx_draw_text(tx, 28, hrs[i], GFX_WHITE, GFX_BLACK, 1);
+		}
+	} else {
+		/* 06 (90), 12 (279), 18 (468) */
+		gfx_draw_text(157, 12, sched->days[0].date_str + 5, GFX_WHITE, GFX_BLACK, 2);
+		gfx_draw_text(285 + (171 - sync_w) / 2, 12, sync_str, GFX_WHITE, GFX_BLACK, 2);
+		const char *hrs[] = {"06", "12", "18"};
+		for (int i = 0; i < 3; i++) {
+			int tx = TIMELINE_X + (i * TIMELINE_W) / 2 -
+				 (i == 2 ? 12 : (i > 0 ? 6 : 0));
+			gfx_draw_text(tx, 28, hrs[i], GFX_WHITE, GFX_BLACK, 1);
+		}
 	}
 
 	/* Last content-change timestamp and 5-bucket battery on right */
@@ -78,8 +102,12 @@ static void draw_status_bar(const cal_schedule_t *sched,
 	gfx_draw_text(rx, 12, right_buf, GFX_WHITE, GFX_BLACK, 2);
 }
 
-static void draw_7day_timeline(const cal_schedule_t *sched, bool show_sat, bool show_sun)
+static void draw_7day_timeline(const cal_schedule_t *sched,
+			      bool show_sat, bool show_sun, bool show_evening)
 {
+	int tl_hours = show_evening ? 18 : 12;
+	int tl_span_min = tl_hours * 60;
+	int tl_end_min = TIMELINE_START_MIN + tl_span_min;
 	int vis_rows = 5 + (show_sat ? 1 : 0) + (show_sun ? 1 : 0);
 	int row_h = BODY_H / vis_rows; /* 88 px (5d), 73 px (6d), 63 px (7d) */
 	int row_idx = 0;
@@ -107,14 +135,14 @@ static void draw_7day_timeline(const cal_schedule_t *sched, bool show_sat, bool 
 			gfx_draw_text(10, ry + 34, day->date_str + 5, GFX_BLACK, GFX_WHITE, 1);
 		}
 
-		/* 06-24h timeline track (full row height for thick bars + inline text) */
+		/* 06-18h (or 06-24h) timeline track */
 		int bar_y = ry + 4;
 		int bar_h = row_h - 8;
 		gfx_draw_rect(TIMELINE_X, bar_y, TIMELINE_W, bar_h, GFX_BLACK);
 
-		/* 6h tick marks (12, 18) */
-		for (int h = 12; h < 24; h += 6) {
-			int tx = TIMELINE_X + ((h - 6) * TIMELINE_W) / 18;
+		/* 6h tick marks (12, and 18 when 06-24) */
+		for (int h = 12; h < 6 + tl_hours; h += 6) {
+			int tx = TIMELINE_X + ((h - 6) * TIMELINE_W) / tl_hours;
 			gfx_draw_vline(tx, bar_y - 2, bar_h + 4, GFX_BLACK);
 		}
 
@@ -136,24 +164,24 @@ static void draw_7day_timeline(const cal_schedule_t *sched, bool show_sat, bool 
 		int ev_ey[CAL_MAX_EVENTS_DAY];
 		int ev_eh[CAL_MAX_EVENTS_DAY];
 
-		/* Pass 1: Render event bars on 06:00-24:00 timeline */
+		/* Pass 1: Render event bars on timeline */
 		for (int e = 0; e < day->event_count; e++) {
 			const cal_event_t *ev = &day->events[e];
 			int s_min = ev->all_day ? TIMELINE_START_MIN : ev->start_min;
-			int e_min = ev->all_day ? 1440 : ev->end_min;
-			if (e_min <= TIMELINE_START_MIN) {
+			int e_min = ev->all_day ? tl_end_min : ev->end_min;
+			if (e_min <= TIMELINE_START_MIN || s_min >= tl_end_min) {
 				ev_w[e] = 0;
 				continue;
 			}
 			if (s_min < TIMELINE_START_MIN) {
 				s_min = TIMELINE_START_MIN;
 			}
-			if (e_min > 1440) {
-				e_min = 1440;
+			if (e_min > tl_end_min) {
+				e_min = tl_end_min;
 			}
 
-			int sx = TIMELINE_X + ((s_min - TIMELINE_START_MIN) * TIMELINE_W) / TIMELINE_SPAN_MIN;
-			int ex = TIMELINE_X + ((e_min - TIMELINE_START_MIN) * TIMELINE_W) / TIMELINE_SPAN_MIN;
+			int sx = TIMELINE_X + ((s_min - TIMELINE_START_MIN) * TIMELINE_W) / tl_span_min;
+			int ex = TIMELINE_X + ((e_min - TIMELINE_START_MIN) * TIMELINE_W) / tl_span_min;
 			int w = ex - sx;
 			if (w < 6) {
 				w = 6;
@@ -202,8 +230,16 @@ static void draw_7day_timeline(const cal_schedule_t *sched, bool show_sat, bool 
 		}
 
 		/* Pass 2: Draw full event title centered at each bar's midpoint */
+		int vis_cnt = 0;
+		for (int e = 0; e < day->event_count; e++) {
+			if (ev_w[e] > 0) {
+				vis_cnt++;
+			}
+		}
+
 		int prev_lbl_end = -1;
 		int prev_lbl_y = -1;
+		int vis_idx = 0;
 		for (int e = 0; e < day->event_count; e++) {
 			if (ev_w[e] <= 0) {
 				continue;
@@ -228,14 +264,18 @@ static void draw_7day_timeline(const cal_schedule_t *sched, bool show_sat, bool 
 			}
 
 			int ty = ey + (eh - 16) / 2;
-			/* Stagger vertically if adjacent labels would overlap horizontally */
-			if (eh >= 40 && tx < prev_lbl_end && prev_lbl_y >= 0) {
+			if (vis_cnt == 2 && eh >= 40) {
+				/* Two items in row: place 1st up, 2nd down */
+				ty = (vis_idx == 0) ? (ey + 3) : (ey + eh - 19);
+			} else if (eh >= 40 && tx < prev_lbl_end && prev_lbl_y >= 0) {
+				/* Stagger vertically if adjacent labels would overlap horizontally */
 				if (prev_lbl_y <= ey + eh / 2 - 8) {
 					ty = ey + eh - 19;
 				} else {
 					ty = ey + 3;
 				}
 			}
+			vis_idx++;
 
 			bool fits_inside = (w >= draw_w + 6);
 			if (fits_inside && ev->source == CAL_SRC_EXCHANGE) {
@@ -253,7 +293,8 @@ static void draw_7day_timeline(const cal_schedule_t *sched, bool show_sat, bool 
 	}
 }
 
-static void draw_next_week_list(const cal_schedule_t *sched, bool show_sat, bool show_sun)
+static void draw_next_week_list(const cal_schedule_t *sched,
+				bool show_sat, bool show_sun)
 {
 	/* Vertical divider */
 	gfx_fill_rect(RIGHT_X - 1, BODY_Y, 2, BODY_H, GFX_BLACK);
@@ -316,9 +357,10 @@ void ui_render_calendar(const cal_schedule_t *sched,
 {
 	bool show_sat = false, show_sun = false;
 	check_weekend_visibility(sched, &show_sat, &show_sun);
+	bool show_evening = has_evening_events(sched);
 	gfx_clear(GFX_WHITE);
-	draw_status_bar(sched, pwr, last_changed_tm);
-	draw_7day_timeline(sched, show_sat, show_sun);
+	draw_status_bar(sched, pwr, last_changed_tm, show_evening);
+	draw_7day_timeline(sched, show_sat, show_sun, show_evening);
 	draw_next_week_list(sched, show_sat, show_sun);
 }
 

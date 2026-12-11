@@ -1,0 +1,37 @@
+source "Kconfig.zephyr"
+
+menu "Wireless UART Configuration"
+
+config APP_DEFAULT_ROLE_CENTRAL
+	bool "Default BLE role is Central (otherwise Peripheral)"
+	default n
+	help
+	  Select the initial BLE role before any configuration is saved to NVS.
+	  Can be changed at runtime via the SoftAP web portal.
+
+config APP_UART_BAUDRATE
+	int "Default hardware UART0 baud rate"
+	default 115200
+	help
+	  Baud rate for hardware UART0 (GPIO 16 TX / GPIO 17 RX).
+
+config APP_BLE_PAIRING_TIMEOUT_SEC
+	int "BLE pairing window duration (seconds)"
+	default 60
+	help
+	  Duration of the open Just Works pairing window when triggered.
+
+config APP_SOFTAP_SSID
+	string "SoftAP SSID prefix"
+	default "ESP32C6-UART-CFG"
+	help
+	  SSID used when the SoftAP configuration portal is triggered via GPIO.
+
+config APP_SOFTAP_TIMEOUT_SEC
+	int "SoftAP auto-disable inactivity timeout (seconds, 0 = manual only)"
+	default 300
+	help
+	  Automatically stops SoftAP after this many seconds so BLE gets full
+	  2.4 GHz radio airtime. Set to 0 to disable auto-timeout.
+
+endmenu
