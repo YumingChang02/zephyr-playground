@@ -13,6 +13,7 @@ struct app_config_data {
 	enum app_ble_role role;
 	uint32_t uart_baudrate;
 	char device_name[32];
+	bool traffic_log;
 };
 
 /**
@@ -31,5 +32,15 @@ void app_config_get(struct app_config_data *out);
  * @return 0 on success, negative errno on failure.
  */
 int app_config_save(const struct app_config_data *cfg);
+
+/**
+ * @brief Fast check whether verbose per-packet TX/RX logging is enabled.
+ */
+bool app_config_traffic_log_enabled(void);
+
+/**
+ * @brief Enable or disable verbose per-packet TX/RX logging and persist to NVS.
+ */
+int app_config_set_traffic_log(bool enabled);
 
 #endif /* APP_CONFIG_H_ */

@@ -115,7 +115,9 @@ static uint8_t central_notify_cb(struct bt_conn *conn,
 		return BT_GATT_ITER_STOP;
 	}
 
-	LOG_INF("BLE RX (Central): %u B", length);
+	if (app_config_traffic_log_enabled()) {
+		LOG_INF("BLE RX (Central): %u B", length);
+	}
 	if (app_rx_cb && length > 0) {
 		app_rx_cb(data, length);
 	}
@@ -339,7 +341,9 @@ static void nus_received_cb(struct bt_conn *conn, const void *data, uint16_t len
 	ARG_UNUSED(conn);
 	ARG_UNUSED(ctx);
 
-	LOG_INF("BLE RX (Periph): %u B", len);
+	if (app_config_traffic_log_enabled()) {
+		LOG_INF("BLE RX (Periph): %u B", len);
+	}
 	if (app_rx_cb && len > 0) {
 		app_rx_cb(data, len);
 	}
@@ -549,7 +553,9 @@ int ble_uart_send(const uint8_t *data, size_t len)
 			return -EACCES;
 		}
 		err = bt_nus_send(active_conn, data, (uint16_t)len);
-		LOG_INF("BLE TX (Periph->Central): %zu B (err=%d)", len, err);
+		if (app_config_traffic_log_enabled() || err) {
+			LOG_INF("BLE TX (Periph->Central): %zu B (err=%d)", len, err);
+		}
 		return err;
 	}
 
@@ -560,7 +566,9 @@ int ble_uart_send(const uint8_t *data, size_t len)
 
 	err = bt_gatt_write_without_response(active_conn, nus_rx_handle,
 					     data, (uint16_t)len, false);
-	LOG_INF("BLE TX (Central->Periph): %zu B (err=%d)", len, err);
+	if (app_config_traffic_log_enabled() || err) {
+		LOG_INF("BLE TX (Central->Periph): %zu B (err=%d)", len, err);
+	}
 	return err;
 }
 

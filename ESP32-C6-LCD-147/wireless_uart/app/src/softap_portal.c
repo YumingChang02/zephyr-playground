@@ -190,7 +190,8 @@ static void handle_get_index(int client)
 		 "Role: <b>%s</b> | BLE: <b>%s</b> (MTU %u)<br>"
 		 "Peer: <code>%s</code><br>"
 		 "Bonded: <code>%s</code> | Pairing: <b>%s</b><br>"
-		 "UART0 RX: %u B | TX: %u B | Drops: %u/%u</div>"
+		 "UART0 RX: %u B | TX: %u B | Drops: %u/%u<br>"
+		 "Packet Logs: <b>%s</b></div>"
 		 "<div class='card'><form method='POST' action='/save'>"
 		 "<label>BLE Role<select name='role'>"
 		 "<option value='0'%s>Peripheral (Advertise NUS)</option>"
@@ -209,6 +210,7 @@ static void handle_get_index(int client)
 		 "<div class='card'><b>Actions</b><div class='row'>"
 		 "<form method='POST' action='/pair'><button class='warn'>Open Pairing (60s)</button></form>"
 		 "<form method='POST' action='/unpair'><button class='danger'>Clear Bonds</button></form>"
+		 "<form method='POST' action='/tlog'><button class='muted'>%s Packet Logs</button></form>"
 		 "<form method='POST' action='/stop'><button class='muted'>Stop SoftAP</button></form>"
 		 "</div></div></body></html>",
 		 cfg.role == APP_BLE_ROLE_CENTRAL ? "Central" : "Peripheral",
@@ -216,10 +218,12 @@ static void handle_get_index(int client)
 		 ble.mtu, ble.peer_addr, ble.bonded_addr,
 		 ble.pairing_open ? "OPEN" : "Closed",
 		 ustats.rx_bytes, ustats.tx_bytes, ustats.rx_drops, ustats.tx_drops,
+		 cfg.traffic_log ? "Verbose (ON)" : "Quiet (OFF)",
 		 cfg.role == APP_BLE_ROLE_PERIPHERAL ? " selected" : "",
 		 cfg.role == APP_BLE_ROLE_CENTRAL ? " selected" : "",
 		 cfg.device_name,
-		 cfg.uart_baudrate);
+		 cfg.uart_baudrate,
+		 cfg.traffic_log ? "Disable" : "Enable");
 
 	send_http_response(client, "200 OK", "text/html", html);
 }
@@ -293,6 +297,10 @@ static void handle_http_client(int client)
 				   "<meta http-equiv='refresh' content='0;url=/'>");
 	} else if (strncmp(req, "POST /unpair ", 13) == 0) {
 		ble_uart_clear_bonds();
+		send_http_response(client, "303 See Other", "text/html",
+				   "<meta http-equiv='refresh' content='0;url=/'>");
+	} else if (strncmp(req, "POST /tlog ", 11) == 0) {
+		app_config_set_traffic_log(!app_config_traffic_log_enabled());
 		send_http_response(client, "303 See Other", "text/html",
 				   "<meta http-equiv='refresh' content='0;url=/'>");
 	} else if (strncmp(req, "POST /stop ", 11) == 0) {

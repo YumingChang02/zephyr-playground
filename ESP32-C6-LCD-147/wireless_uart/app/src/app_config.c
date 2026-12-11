@@ -13,6 +13,7 @@ static struct app_config_data current_cfg = {
 			: APP_BLE_ROLE_PERIPHERAL,
 	.uart_baudrate = CONFIG_APP_UART_BAUDRATE,
 	.device_name = CONFIG_BT_DEVICE_NAME,
+	.traffic_log = false,
 };
 
 static K_MUTEX_DEFINE(cfg_lock);
@@ -56,6 +57,17 @@ static int app_settings_set(const char *name, size_t len,
 			buf[sizeof(buf) - 1] = '\0';
 			strncpy(current_cfg.device_name, buf, sizeof(current_cfg.device_name));
 			current_cfg.device_name[sizeof(current_cfg.device_name) - 1] = '\0';
+		}
+		k_mutex_unlock(&cfg_lock);
+		return rc < 0 ? rc : 0;
+	}
+
+	if (strcmp(name, "tlog") == 0 && len == sizeof(uint8_t)) {
+		uint8_t val = 0;
+
+		rc = read_cb(cb_arg, &val, sizeof(val));
+		if (rc >= 0) {
+			current_cfg.traffic_log = (val != 0);
 		}
 		k_mutex_unlock(&cfg_lock);
 		return rc < 0 ? rc : 0;
@@ -137,5 +149,29 @@ int app_config_save(const struct app_config_data *cfg)
 		cfg->role == APP_BLE_ROLE_CENTRAL ? "Central" : "Peripheral",
 		cfg->uart_baudrate,
 		cfg->device_name);
+	return 0;
+}
+
+bool app_config_traffic_log_enabled(void)
+{
+	return current_cfg.traffic_log;
+}
+
+int app_config_set_traffic_log(bool enabled)
+{
+	uint8_t val = enabled ? 1 : 0;
+
+	k_mutex_lock(&cfg_lock, K_FOREVER);
+	current_cfg.traffic_log = enabled;
+	k_mutex_unlock(&cfg_lock);
+
+	int err = settings_save_one("wuart/tlog", &val, sizeof(val));
+
+	if (err) {
+		LOG_ERR("Failed to save traffic_log: %d", err);
+		return err;
+	}
+
+	LOG_INF("Verbose TX/RX traffic logging: %s", enabled ? "ON" : "OFF");
 	return 0;
 }
