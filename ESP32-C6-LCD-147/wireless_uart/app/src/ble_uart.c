@@ -553,7 +553,7 @@ int ble_uart_send(const uint8_t *data, size_t len)
 			return -EACCES;
 		}
 		err = bt_nus_send(active_conn, data, (uint16_t)len);
-		if (app_config_traffic_log_enabled() || err) {
+		if (app_config_traffic_log_enabled() || (err && err != -ENOMEM && err != -EAGAIN)) {
 			LOG_INF("BLE TX (Periph->Central): %zu B (err=%d)", len, err);
 		}
 		return err;
@@ -566,7 +566,7 @@ int ble_uart_send(const uint8_t *data, size_t len)
 
 	err = bt_gatt_write_without_response(active_conn, nus_rx_handle,
 					     data, (uint16_t)len, false);
-	if (app_config_traffic_log_enabled() || err) {
+	if (app_config_traffic_log_enabled() || (err && err != -ENOMEM && err != -EAGAIN)) {
 		LOG_INF("BLE TX (Central->Periph): %zu B (err=%d)", len, err);
 	}
 	return err;

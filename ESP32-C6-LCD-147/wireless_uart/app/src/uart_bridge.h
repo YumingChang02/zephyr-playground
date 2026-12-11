@@ -4,7 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-typedef void (*uart_bridge_rx_cb_t)(const uint8_t *data, size_t len);
+typedef int (*uart_bridge_rx_cb_t)(const uint8_t *data, size_t len);
 
 struct uart_bridge_stats {
 	uint32_t rx_bytes;

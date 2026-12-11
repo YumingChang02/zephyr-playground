@@ -20,13 +20,14 @@ static int64_t btn_press_ms;
 static struct k_work_delayable long_press_work;
 static struct k_work short_press_work;
 
-static void on_uart0_rx(const uint8_t *data, size_t len)
+static int on_uart0_rx(const uint8_t *data, size_t len)
 {
 	int err = ble_uart_send(data, len);
 
-	if (err && err != -ENOTCONN && err != -EACCES) {
+	if (err && err != -ENOTCONN && err != -EACCES && err != -ENOMEM && err != -EAGAIN) {
 		LOG_WRN("ble_uart_send(%zu B) failed: %d", len, err);
 	}
+	return err;
 }
 
 static void on_ble_rx(const uint8_t *data, size_t len)

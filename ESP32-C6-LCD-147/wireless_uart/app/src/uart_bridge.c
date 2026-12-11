@@ -32,13 +32,19 @@ static void rx_flush_handler(struct k_work *work)
 	uint8_t buf[UART_BLE_CHUNK_MAX];
 	uint32_t len;
 
-	while ((len = ring_buf_get(&uart_rx_rb, buf, sizeof(buf))) > 0) {
+	while ((len = ring_buf_peek(&uart_rx_rb, buf, sizeof(buf))) > 0) {
+		if (app_rx_cb) {
+			int err = app_rx_cb(buf, len);
+
+			if (err == -ENOMEM || err == -EAGAIN || err == -ENOBUFS) {
+				k_work_reschedule(&rx_flush_work, K_MSEC(2));
+				return;
+			}
+		}
 		if (app_config_traffic_log_enabled()) {
 			LOG_INF("UART0 RX -> BLE: %u B", len);
 		}
-		if (app_rx_cb) {
-			app_rx_cb(buf, len);
-		}
+		ring_buf_get(&uart_rx_rb, buf, len);
 	}
 }
 
