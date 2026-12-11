@@ -85,6 +85,21 @@ static void start_peripheral_adv(void)
 /* Central scan & GATT discovery */
 static void start_central_scan(void);
 
+static void central_subscribe_cb(struct bt_conn *conn, uint8_t err,
+				 struct bt_gatt_subscribe_params *params)
+{
+	ARG_UNUSED(conn);
+	ARG_UNUSED(params);
+
+	if (err) {
+		LOG_ERR("Central: CCCD subscribe failed (err %u)", err);
+		central_ready = false;
+	} else {
+		central_ready = true;
+		LOG_INF("Central: CCCD subscribe confirmed, ready for RX/TX");
+	}
+}
+
 static uint8_t central_notify_cb(struct bt_conn *conn,
 				 struct bt_gatt_subscribe_params *params,
 				 const void *data, uint16_t length)
@@ -99,6 +114,7 @@ static uint8_t central_notify_cb(struct bt_conn *conn,
 		return BT_GATT_ITER_STOP;
 	}
 
+	LOG_INF("BLE RX (Central): %u B", length);
 	if (app_rx_cb && length > 0) {
 		app_rx_cb(data, length);
 	}
@@ -168,6 +184,7 @@ static uint8_t discover_func(struct bt_conn *conn, const struct bt_gatt_attr *at
 	if (bt_uuid_cmp(discover_params.uuid, &ccc_uuid.uuid) == 0) {
 		memset(&subscribe_params, 0, sizeof(subscribe_params));
 		subscribe_params.notify = central_notify_cb;
+		subscribe_params.subscribe = central_subscribe_cb;
 		subscribe_params.value = BT_GATT_CCC_NOTIFY;
 		subscribe_params.value_handle = nus_tx_handle;
 		subscribe_params.ccc_handle = attr->handle;
@@ -321,6 +338,7 @@ static void nus_received_cb(struct bt_conn *conn, const void *data, uint16_t len
 	ARG_UNUSED(conn);
 	ARG_UNUSED(ctx);
 
+	LOG_INF("BLE RX (Periph): %u B", len);
 	if (app_rx_cb && len > 0) {
 		app_rx_cb(data, len);
 	}
@@ -518,23 +536,31 @@ int ble_uart_init(enum app_ble_role role, const char *device_name, ble_uart_rx_c
 
 int ble_uart_send(const uint8_t *data, size_t len)
 {
+	int err;
+
 	if (!active_conn || !data || len == 0) {
 		return -ENOTCONN;
 	}
 
 	if (active_role == APP_BLE_ROLE_PERIPHERAL) {
 		if (!nus_notif_enabled) {
+			LOG_WRN("BLE TX (Periph) skipped: notifications disabled");
 			return -EACCES;
 		}
-		return bt_nus_send(active_conn, data, (uint16_t)len);
+		err = bt_nus_send(active_conn, data, (uint16_t)len);
+		LOG_INF("BLE TX (Periph->Central): %zu B (err=%d)", len, err);
+		return err;
 	}
 
 	if (!central_ready || nus_rx_handle == 0) {
+		LOG_WRN("BLE TX (Central) skipped: not ready");
 		return -ENOTCONN;
 	}
 
-	return bt_gatt_write_without_response(active_conn, nus_rx_handle,
-					      data, (uint16_t)len, false);
+	err = bt_gatt_write_without_response(active_conn, nus_rx_handle,
+					     data, (uint16_t)len, false);
+	LOG_INF("BLE TX (Central->Periph): %zu B (err=%d)", len, err);
+	return err;
 }
 
 void ble_uart_start_pairing(void)

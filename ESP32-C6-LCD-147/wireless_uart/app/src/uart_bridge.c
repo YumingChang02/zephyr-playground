@@ -30,6 +30,7 @@ static void rx_flush_handler(struct k_work *work)
 	uint32_t len;
 
 	while ((len = ring_buf_get(&uart_rx_rb, buf, sizeof(buf))) > 0) {
+		LOG_INF("UART0 RX -> BLE: %u B", len);
 		if (app_rx_cb) {
 			app_rx_cb(buf, len);
 		}
@@ -152,6 +153,7 @@ size_t uart_bridge_write(const uint8_t *data, size_t len)
 	}
 
 	if (put > 0) {
+		LOG_INF("BLE -> UART0 TX: %u B", put);
 		uart_irq_tx_enable(uart_dev);
 	}
 
