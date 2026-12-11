@@ -95,11 +95,15 @@ def run_latency_test(ser: serial.Serial, pings: int, timeout_s: float) -> bool:
 
 
 def run_sustained_duration_test(
-    ser: serial.Serial, duration_s: float, baud: int, timeout_s: float
-) -> bool:
-    """Continuously stream bytes for duration_s seconds and report average bps."""
+    ser: serial.Serial,
+    duration_s: float,
+    baud: int,
+    timeout_s: float,
+    max_inflight: int = 0,
+) -> Tuple[bool, float, int]:
+    """Continuously stream bytes for duration_s seconds with optional sliding window."""
     if duration_s <= 0:
-        return True
+        return True, 0.0, 0
 
     ser.reset_input_buffer()
     ser.reset_output_buffer()
@@ -128,6 +132,19 @@ def run_sustained_duration_test(
 
     try:
         while time.perf_counter() < t_end:
+            if max_inflight > 0:
+                stall_deadline = time.monotonic() + timeout_s
+                while time.perf_counter() < t_end:
+                    with rx_lock:
+                        inflight = len(tx_buf) - len(rx_buf)
+                    if inflight < max_inflight:
+                        break
+                    if time.monotonic() >= stall_deadline:
+                        break
+                    time.sleep(0.001)
+                if time.perf_counter() >= t_end:
+                    break
+
             chunk = os.urandom(chunk_size)
             tx_buf.extend(chunk)
             ser.write(chunk)
@@ -141,7 +158,8 @@ def run_sustained_duration_test(
                 inst_kbps = (delta_b * 8.0) / dt / 1000.0
                 print(
                     f"    [{now - t_start:5.1f}s] TX={len(tx_buf)} B, "
-                    f"RX={cur_rx} B, interval={inst_kbps:.2f} kbps"
+                    f"RX={cur_rx} B, inflight={len(tx_buf) - cur_rx} B, "
+                    f"interval={inst_kbps:.2f} kbps"
                 )
                 last_report = now
                 last_rx_count = cur_rx
@@ -162,22 +180,22 @@ def run_sustained_duration_test(
     total_elapsed = time.perf_counter() - t_start
     rx = bytes(rx_buf)
     tx = bytes(tx_buf)
+    avg_kbps = (len(rx) * 8.0) / total_elapsed / 1000.0
 
     if rx != tx:
         print(
-            f"  [FAIL] Sustained {duration_s:.0f}s stream: sent {len(tx)} B, got {len(rx)} B "
+            f"  [FAIL] Window={max_inflight or 'unbounded'}: sent {len(tx)} B, got {len(rx)} B "
             f"(first mismatch at byte {_first_diff(tx, rx)})"
         )
-        return False
+        return False, avg_kbps, len(rx)
 
-    avg_bps = (len(tx) * 8.0) / total_elapsed
-    wire_eff = (avg_bps / baud) * 100.0
+    wire_eff = ((avg_kbps * 1000.0) / baud) * 100.0
     print(
-        f"  [PASS] Sustained {total_elapsed:.2f} s (TX {tx_elapsed:.2f} s): "
-        f"{len(tx)} B verified -> avg {len(tx) / total_elapsed:.0f} B/s "
-        f"({avg_bps / 1000.0:.2f} kbps, {wire_eff:.1f}% of {baud} baud)"
+        f"  [PASS] Window={max_inflight or 'unbounded'} ({total_elapsed:.2f} s, TX {tx_elapsed:.2f} s): "
+        f"{len(tx)} B -> {len(tx) / total_elapsed:.0f} B/s "
+        f"({avg_kbps:.2f} kbps, {wire_eff:.1f}% of {baud} baud)"
     )
-    return True
+    return True, avg_kbps, len(tx)
 
 
 def run_blast_test(
@@ -252,7 +270,8 @@ def main() -> int:
     parser.add_argument("--port", required=True, help="Serial port wired to Central UART0")
     parser.add_argument("--baud", type=int, default=115200, help="UART0 baud rate (default: 115200)")
     parser.add_argument("--pings", type=int, default=50, help="Number of RTT pings (default: 50)")
-    parser.add_argument("--duration", type=float, default=60.0, help="Seconds for sustained bps test (default: 60, 0=skip)")
+    parser.add_argument("--duration", type=float, default=15.0, help="Seconds per sustained sweep step (default: 15, 0=skip)")
+    parser.add_argument("--inflight", type=int, nargs="+", default=[1024, 2048, 4096, 8192], help="Max-inflight window sizes to sweep (default: 1024 2048 4096 8192)")
     parser.add_argument("--blast-bytes", type=int, default=32768, help="Bytes for zero-wait blast stress test (default: 32768, 0=skip)")
     parser.add_argument("--timeout", type=float, default=5.0, help="Per-step read timeout in seconds (default: 5.0)")
     args = parser.parse_args()
@@ -288,8 +307,20 @@ def main() -> int:
         ok = run_latency_test(ser, args.pings, args.timeout) and ok
 
         if args.duration > 0:
-            print(f"\n3. Sustained throughput test ({args.duration:.0f}s):")
-            ok = run_sustained_duration_test(ser, args.duration, args.baud, args.timeout) and ok
+            print(f"\n3. Sustained throughput sweep ({args.duration:.0f}s per window: {args.inflight}):")
+            sweep_results = []
+            for win in args.inflight:
+                passed, kbps, nbytes = run_sustained_duration_test(
+                    ser, args.duration, args.baud, args.timeout, max_inflight=win
+                )
+                sweep_results.append((win, passed, kbps, nbytes))
+                ok = ok and passed
+                time.sleep(0.2)
+
+            print("\n   Sweep Summary:")
+            for win, passed, kbps, nbytes in sweep_results:
+                status = "PASS" if passed else "FAIL"
+                print(f"     max-inflight={win:5d} B -> [{status}] {kbps:7.2f} kbps ({nbytes} B)")
 
         if args.blast_bytes > 0:
             print(f"\n4. Zero-wait blast stress test ({args.blast_bytes} B):")
