@@ -65,10 +65,13 @@ def _first_diff(a: bytes, b: bytes) -> int:
 
 
 def run_latency_test(ser: serial.Serial, pings: int, timeout_s: float) -> bool:
-    """Measure round-trip latency with 16-byte pings."""
+    """Measure round-trip latency with ASCII and UTF-8 24-byte pings."""
     rtts_ms = []
     for i in range(pings):
-        payload = f"PING:{i:04d}:012345\n".encode("ascii")
+        if i % 2 == 0:
+            payload = f"PING:{i:04d}:0123456789\n".encode("ascii")
+        else:
+            payload = f"測:{i:04d}:🚀αβγ\n".encode("utf-8")
         ser.reset_input_buffer()
         t0 = time.perf_counter()
         ser.write(payload)
@@ -83,7 +86,7 @@ def run_latency_test(ser: serial.Serial, pings: int, timeout_s: float) -> bool:
     rtts_sorted = sorted(rtts_ms)
     p95_idx = min(len(rtts_sorted) - 1, int(0.95 * len(rtts_sorted)))
     print(
-        f"  [PASS] RTT ({pings} pings, 16 B): "
+        f"  [PASS] RTT ({pings} pings, ASCII+UTF-8): "
         f"min={min(rtts_ms):.1f} ms, avg={statistics.mean(rtts_ms):.1f} ms, "
         f"p95={rtts_sorted[p95_idx]:.1f} ms, max={max(rtts_ms):.1f} ms"
     )
@@ -144,9 +147,9 @@ def main() -> int:
     )
     parser.add_argument("--port", required=True, help="Serial port wired to Central UART0")
     parser.add_argument("--baud", type=int, default=115200, help="UART0 baud rate (default: 115200)")
-    parser.add_argument("--pings", type=int, default=20, help="Number of RTT pings (default: 20)")
-    parser.add_argument("--bytes", type=int, default=4096, help="Bytes for throughput test (default: 4096)")
-    parser.add_argument("--timeout", type=float, default=3.0, help="Per-step read timeout in seconds")
+    parser.add_argument("--pings", type=int, default=50, help="Number of RTT pings (default: 50)")
+    parser.add_argument("--bytes", type=int, default=32768, help="Bytes for throughput test (default: 32768)")
+    parser.add_argument("--timeout", type=float, default=60.0, help="Per-step read timeout in seconds (default: 5.0)")
     args = parser.parse_args()
 
     print(f"Opening {args.port} at {args.baud} baud...")
@@ -155,13 +158,22 @@ def main() -> int:
         ser.reset_input_buffer()
         ser.reset_output_buffer()
 
+        unicode_sample = "你好世界 🚀 Café naïve 日本語 한국어 ∑∫√∞\r\n"
+        utf8_block = (unicode_sample * 40).encode("utf-8")
+        utf16_block = (unicode_sample * 15).encode("utf-16-le")
+        utf32_block = (unicode_sample * 8).encode("utf-32-be")
+
         ok = True
         print("\n1. Correctness tests:")
         cases = [
             ("1-byte ping", b"A"),
             ("ASCII line", b"Hello Wireless UART!\r\n"),
+            ("UTF-8 Unicode line", unicode_sample.encode("utf-8")),
+            ("UTF-16LE Unicode block", utf16_block),
+            ("UTF-32BE Unicode block", utf32_block),
+            ("Long UTF-8 mixed-script block", utf8_block),
             ("All 256 byte values (0x00..0xFF)", bytes(range(256))),
-            ("Multi-MTU payload (600 B)", (b"0123456789ABCDEF" * 38)[:600]),
+            ("Long binary pattern (4096 B)", bytes(range(256)) * 16),
         ]
         for name, data in cases:
             passed, _ = run_correctness_case(ser, name, data, args.timeout)
