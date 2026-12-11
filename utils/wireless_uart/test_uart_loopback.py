@@ -263,6 +263,111 @@ def run_blast_test(
     return False
 
 
+def _build_unicode_corpus(stride: int = 1) -> str:
+    """Build string covering Unicode scalar values U+0000..U+10FFFF (excluding surrogates)."""
+    chars = []
+    for cp in range(0x0000, 0xD800, stride):
+        chars.append(chr(cp))
+    for cp in range(0xE000, 0x110000, stride):
+        chars.append(chr(cp))
+    return "".join(chars)
+
+
+def run_unicode_sweep(
+    ser: serial.Serial,
+    baud: int,
+    timeout_s: float,
+    max_inflight: int,
+    stride: int = 1,
+) -> bool:
+    """Sweep all valid Unicode scalar values encoded as UTF-8, UTF-16LE, and UTF-32BE."""
+    corpus = _build_unicode_corpus(stride=stride)
+    print(f"  Generated {len(corpus)} Unicode scalar values (stride={stride})")
+
+    all_ok = True
+    for enc in ("utf-8", "utf-16-le", "utf-32-be"):
+        payload = corpus.encode(enc)
+        total = len(payload)
+        ser.reset_input_buffer()
+        ser.reset_output_buffer()
+
+        rx_buf = bytearray()
+        stop_event = threading.Event()
+        rx_lock = threading.Lock()
+
+        def rx_worker() -> None:
+            while not stop_event.is_set():
+                waiting = ser.in_waiting
+                data = ser.read(waiting if waiting > 0 else 1)
+                if data:
+                    with rx_lock:
+                        rx_buf.extend(data)
+
+        reader = threading.Thread(target=rx_worker, daemon=True)
+        reader.start()
+
+        chunk_size = 240
+        offset = 0
+        t0 = time.perf_counter()
+        last_report = t0
+
+        try:
+            while offset < total:
+                if max_inflight > 0:
+                    stall_deadline = time.monotonic() + timeout_s
+                    while True:
+                        with rx_lock:
+                            inflight = offset - len(rx_buf)
+                        if inflight < max_inflight or time.monotonic() >= stall_deadline:
+                            break
+                        time.sleep(0.001)
+
+                end = min(offset + chunk_size, total)
+                ser.write(payload[offset:end])
+                offset = end
+
+                now = time.perf_counter()
+                if now - last_report >= 10.0:
+                    with rx_lock:
+                        cur_rx = len(rx_buf)
+                    pct = (cur_rx * 100.0) / total
+                    print(f"    [{enc}] {cur_rx}/{total} B ({pct:.1f}%)")
+                    last_report = now
+
+            ser.flush()
+            drain_deadline = time.monotonic() + timeout_s
+            last_len = 0
+            while time.monotonic() < drain_deadline:
+                with rx_lock:
+                    cur_len = len(rx_buf)
+                if cur_len >= total:
+                    break
+                if cur_len != last_len:
+                    last_len = cur_len
+                    drain_deadline = time.monotonic() + timeout_s
+                time.sleep(0.02)
+        finally:
+            stop_event.set()
+            reader.join(timeout=1.0)
+
+        elapsed = time.perf_counter() - t0
+        rx = bytes(rx_buf)
+        if rx != payload:
+            print(
+                f"  [FAIL] Full {enc} sweep ({total} B): got {len(rx)} B "
+                f"(first mismatch at byte {_first_diff(payload, rx)})"
+            )
+            all_ok = False
+        else:
+            kbps = (total * 8.0) / elapsed / 1000.0
+            print(
+                f"  [PASS] Full {enc} sweep: {total} B verified in {elapsed:.2f} s "
+                f"({kbps:.2f} kbps, {(kbps * 1000.0 / baud) * 100.0:.1f}% of {baud} baud)"
+            )
+
+    return all_ok
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Correctness & performance test for wireless_uart (Peripheral TX<->RX loopback)."
@@ -272,7 +377,9 @@ def main() -> int:
     parser.add_argument("--pings", type=int, default=50, help="Number of RTT pings (default: 50)")
     parser.add_argument("--duration", type=float, default=15.0, help="Seconds per sustained sweep step (default: 15, 0=skip)")
     parser.add_argument("--inflight", type=int, nargs="+", default=[1024, 2048, 4096, 8192], help="Max-inflight window sizes to sweep (default: 1024 2048 4096 8192)")
-    parser.add_argument("--blast-bytes", type=int, default=32768, help="Bytes for zero-wait blast stress test (default: 32768, 0=skip)")
+    parser.add_argument("--blast-kilobytes", type=int, default=1024, help="Kilobytes for zero-wait blast stress test (default: 1024, 0=skip)")
+    parser.add_argument("--full-unicode", action="store_true", help="Sweep all valid Unicode scalar values (U+0000..U+10FFFF) in UTF-8/16LE/32BE")
+    parser.add_argument("--unicode-stride", type=int, default=1, help="Code point stride for --full-unicode (default: 1 = every code point)")
     parser.add_argument("--timeout", type=float, default=5.0, help="Per-step read timeout in seconds (default: 5.0)")
     args = parser.parse_args()
 
@@ -322,9 +429,14 @@ def main() -> int:
                 status = "PASS" if passed else "FAIL"
                 print(f"     max-inflight={win:5d} B -> [{status}] {kbps:7.2f} kbps ({nbytes} B)")
 
-        if args.blast_bytes > 0:
-            print(f"\n4. Zero-wait blast stress test ({args.blast_bytes} B):")
-            ok = run_blast_test(ser, args.blast_bytes, args.baud, args.timeout) and ok
+        if args.blast_kilobytes > 0:
+            print(f"\n4. Zero-wait blast stress test ({args.blast_kilobytes} kB):")
+            ok = run_blast_test(ser, args.blast_kilobytes * 1024, args.baud, args.timeout) and ok
+
+        if args.full_unicode:
+            win = args.inflight[0] if args.inflight else 4096
+            print(f"\n5. Full Unicode sweep (UTF-8 / UTF-16LE / UTF-32BE, max-inflight={win} B):")
+            ok = run_unicode_sweep(ser, args.baud, args.timeout, win, args.unicode_stride) and ok
 
     print(f"\nResult: {'ALL PASSED' if ok else 'FAILED'}")
     return 0 if ok else 1
