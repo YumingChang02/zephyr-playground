@@ -32,6 +32,7 @@ static struct bt_gatt_subscribe_params subscribe_params;
 static struct bt_gatt_exchange_params mtu_params;
 static uint16_t nus_rx_handle;
 static uint16_t nus_tx_handle;
+static uint16_t nus_srv_end_handle;
 static bool central_ready;
 
 static const struct bt_data ad_data[] = {
@@ -128,60 +129,60 @@ static uint8_t discover_func(struct bt_conn *conn, const struct bt_gatt_attr *at
 	int err;
 
 	if (!attr) {
+		if (params->type == BT_GATT_DISCOVER_CHARACTERISTIC && nus_tx_handle != 0) {
+			LOG_INF("Discovered NUS handles (rx=0x%04x, tx=0x%04x), finding CCCD...",
+				nus_rx_handle, nus_tx_handle);
+			discover_params.uuid = &ccc_uuid.uuid;
+			discover_params.start_handle = nus_tx_handle + 1;
+			discover_params.end_handle = nus_srv_end_handle;
+			discover_params.type = BT_GATT_DISCOVER_DESCRIPTOR;
+
+			err = bt_gatt_discover(conn, &discover_params);
+			if (err) {
+				LOG_ERR("Discover NUS TX CCCD failed: %d", err);
+			}
+			return BT_GATT_ITER_STOP;
+		}
+
 		LOG_INF("GATT discovery complete (rx=0x%04x, tx=0x%04x)",
 			nus_rx_handle, nus_tx_handle);
 		memset(params, 0, sizeof(*params));
 		return BT_GATT_ITER_STOP;
 	}
 
-	if (bt_uuid_cmp(discover_params.uuid, &nus_srv_uuid.uuid) == 0) {
+	if (params->type == BT_GATT_DISCOVER_PRIMARY) {
 		const struct bt_gatt_service_val *srv = attr->user_data;
 
+		nus_srv_end_handle = srv->end_handle;
 		LOG_INF("Found NUS service (handles 0x%04x..0x%04x)",
-			attr->handle, srv->end_handle);
-		discover_params.uuid = &nus_rx_uuid.uuid;
+			attr->handle, nus_srv_end_handle);
+
+		discover_params.uuid = NULL;
 		discover_params.start_handle = attr->handle + 1;
-		discover_params.end_handle = srv->end_handle;
+		discover_params.end_handle = nus_srv_end_handle;
 		discover_params.type = BT_GATT_DISCOVER_CHARACTERISTIC;
 
 		err = bt_gatt_discover(conn, &discover_params);
 		if (err) {
-			LOG_ERR("Discover NUS RX char failed: %d", err);
+			LOG_ERR("Discover NUS characteristics failed: %d", err);
 		}
 		return BT_GATT_ITER_STOP;
 	}
 
-	if (bt_uuid_cmp(discover_params.uuid, &nus_rx_uuid.uuid) == 0) {
-		nus_rx_handle = bt_gatt_attr_value_handle(attr);
-		LOG_INF("Found NUS RX handle: 0x%04x", nus_rx_handle);
+	if (params->type == BT_GATT_DISCOVER_CHARACTERISTIC) {
+		const struct bt_gatt_chrc *chrc = attr->user_data;
 
-		discover_params.uuid = &nus_tx_uuid.uuid;
-		discover_params.start_handle = attr->handle + 1;
-		discover_params.type = BT_GATT_DISCOVER_CHARACTERISTIC;
-
-		err = bt_gatt_discover(conn, &discover_params);
-		if (err) {
-			LOG_ERR("Discover NUS TX char failed: %d", err);
+		if (bt_uuid_cmp(chrc->uuid, &nus_rx_uuid.uuid) == 0) {
+			nus_rx_handle = chrc->value_handle;
+			LOG_INF("Found NUS RX handle: 0x%04x", nus_rx_handle);
+		} else if (bt_uuid_cmp(chrc->uuid, &nus_tx_uuid.uuid) == 0) {
+			nus_tx_handle = chrc->value_handle;
+			LOG_INF("Found NUS TX handle: 0x%04x", nus_tx_handle);
 		}
-		return BT_GATT_ITER_STOP;
+		return BT_GATT_ITER_CONTINUE;
 	}
 
-	if (bt_uuid_cmp(discover_params.uuid, &nus_tx_uuid.uuid) == 0) {
-		nus_tx_handle = bt_gatt_attr_value_handle(attr);
-		LOG_INF("Found NUS TX handle: 0x%04x", nus_tx_handle);
-
-		discover_params.uuid = &ccc_uuid.uuid;
-		discover_params.start_handle = attr->handle + 2;
-		discover_params.type = BT_GATT_DISCOVER_DESCRIPTOR;
-
-		err = bt_gatt_discover(conn, &discover_params);
-		if (err) {
-			LOG_ERR("Discover NUS TX CCCD failed: %d", err);
-		}
-		return BT_GATT_ITER_STOP;
-	}
-
-	if (bt_uuid_cmp(discover_params.uuid, &ccc_uuid.uuid) == 0) {
+	if (params->type == BT_GATT_DISCOVER_DESCRIPTOR) {
 		memset(&subscribe_params, 0, sizeof(subscribe_params));
 		subscribe_params.notify = central_notify_cb;
 		subscribe_params.subscribe = central_subscribe_cb;
@@ -194,7 +195,7 @@ static uint8_t discover_func(struct bt_conn *conn, const struct bt_gatt_attr *at
 			LOG_ERR("Subscribe to NUS TX failed: %d", err);
 		} else {
 			central_ready = true;
-			LOG_INF("Central ready: subscribed to NUS TX");
+			LOG_INF("Central subscribed to NUS TX (cccd=0x%04x)", attr->handle);
 		}
 		return BT_GATT_ITER_STOP;
 	}
