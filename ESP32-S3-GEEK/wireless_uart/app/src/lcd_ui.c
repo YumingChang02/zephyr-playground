@@ -183,8 +183,10 @@ void lcd_ui_update(const struct lcd_ui_state *state)
 	uint16_t cyan = rgb565(8, 56, 31);
 	uint16_t green = rgb565(8, 56, 12);
 	uint16_t amber = rgb565(31, 44, 4);
+	uint16_t red = rgb565(31, 8, 4);
 	uint16_t white = rgb565(31, 63, 31);
 	uint16_t muted = rgb565(18, 36, 20);
+	uint16_t bar_bg = rgb565(5, 10, 8);
 
 	const char *role_str = (state->role == APP_BLE_ROLE_CENTRAL) ? "CENTRAL" : "PERIPH";
 	const char *mode_str;
@@ -212,17 +214,34 @@ void lcd_ui_update(const struct lcd_ui_state *state)
 	char baud_line[32];
 	char tx_line[32];
 	char rx_line[32];
+	char buf_line[32];
+
+	uint8_t pct = (state->buf_pct > 100U) ? 100U : state->buf_pct;
+	bool buf_alert = (pct > 85U);
+	uint16_t bar_col = buf_alert ? red : ((pct >= 60U) ? amber : green);
 
 	snprintf(baud_line, sizeof(baud_line), "UART0: %u 8N1", state->uart_baudrate);
 	format_bps(tx_line, sizeof(tx_line), "TX", state->tx_bps);
 	format_bps(rx_line, sizeof(rx_line), "RX", state->rx_bps);
+	if (buf_alert) {
+		snprintf(buf_line, sizeof(buf_line), "BUF ALERT! %u%% (D:%u)", pct, state->drops);
+	} else {
+		snprintf(buf_line, sizeof(buf_line), "BUF: %u%% (D:%u)", pct, state->drops);
+	}
 
 	int role_x = (int)lcd_w - (int)strlen(role_str) * 12 - 8;
-	int y_mode = (lcd_h >= 160) ? 32 : 28;
-	int y_baud = (lcd_h >= 160) ? 56 : 46;
-	int y_div = (lcd_h >= 160) ? 80 : 64;
-	int y_tx = (lcd_h >= 160) ? 94 : 74;
-	int y_rx = (lcd_h >= 160) ? 124 : 102;
+	int y_mode = (lcd_h >= 160) ? 28 : 24;
+	int y_baud = (lcd_h >= 160) ? 48 : 36;
+	int y_div = (lcd_h >= 160) ? 68 : 48;
+	int y_tx = (lcd_h >= 160) ? 74 : 54;
+	int y_rx = (lcd_h >= 160) ? 98 : 74;
+	int y_div2 = (lcd_h >= 160) ? 120 : 94;
+	int y_buf_txt = (lcd_h >= 160) ? 126 : 99;
+	int y_bar = (lcd_h >= 160) ? 146 : 112;
+	int bar_h = (lcd_h >= 160) ? 18 : 16;
+	int bar_x = 8;
+	int bar_w = (int)lcd_w - 16;
+	int fill_w = (bar_w - 2) * (int)pct / 100;
 
 	k_mutex_lock(&lcd_mutex, K_FOREVER);
 
@@ -245,6 +264,15 @@ void lcd_ui_update(const struct lcd_ui_state *state)
 		strip_fill_rect(y0, 0, y_div, lcd_w, 1, line_c);
 		strip_draw_text(y0, 8, y_tx, tx_line, white, 2);
 		strip_draw_text(y0, 8, y_rx, rx_line, cyan, 2);
+
+		strip_fill_rect(y0, 0, y_div2, lcd_w, 1, line_c);
+		strip_draw_text(y0, 8, y_buf_txt, buf_line,
+				buf_alert ? red : muted, (lcd_w >= 300) ? 2 : 1);
+		strip_fill_rect(y0, bar_x, y_bar, bar_w, bar_h, line_c);
+		strip_fill_rect(y0, bar_x + 1, y_bar + 1, bar_w - 2, bar_h - 2, bar_bg);
+		if (fill_w > 0) {
+			strip_fill_rect(y0, bar_x + 1, y_bar + 1, fill_w, bar_h - 2, bar_col);
+		}
 
 		struct display_buffer_descriptor desc = {
 			.buf_size = (uint32_t)(lcd_w * strip_h * sizeof(uint16_t)),

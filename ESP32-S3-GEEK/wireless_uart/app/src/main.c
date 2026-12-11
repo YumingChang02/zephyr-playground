@@ -154,6 +154,10 @@ int main(void)
 		prev_tx = ustats.tx_bytes;
 		prev_rx = ustats.rx_bytes;
 
+		uint8_t buf_pct = (ustats.rx_buf_pct > ustats.tx_buf_pct)
+					  ? ustats.rx_buf_pct
+					  : ustats.tx_buf_pct;
+
 		struct lcd_ui_state ui_state = {
 			.role = ble.role,
 			.ble_connected = ble.connected,
@@ -165,6 +169,8 @@ int main(void)
 			.rx_bps = rx_bps,
 			.tx_total = ustats.tx_bytes,
 			.rx_total = ustats.rx_bytes,
+			.buf_pct = buf_pct,
+			.drops = ustats.rx_drops + ustats.tx_drops,
 		};
 
 		lcd_ui_update(&ui_state);

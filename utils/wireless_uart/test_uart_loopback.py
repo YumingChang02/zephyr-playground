@@ -180,6 +180,71 @@ def run_sustained_duration_test(
     return True
 
 
+def run_blast_test(
+    ser: serial.Serial, blast_bytes: int, baud: int, timeout_s: float
+) -> bool:
+    """Blast blast_bytes in a single write without waiting to stress buffer pressure."""
+    if blast_bytes <= 0:
+        return True
+
+    payload = os.urandom(blast_bytes)
+    rx_buf = bytearray()
+    stop_event = threading.Event()
+    rx_lock = threading.Lock()
+
+    def rx_worker() -> None:
+        while not stop_event.is_set():
+            waiting = ser.in_waiting
+            data = ser.read(waiting if waiting > 0 else 1)
+            if data:
+                with rx_lock:
+                    rx_buf.extend(data)
+
+    ser.reset_input_buffer()
+    ser.reset_output_buffer()
+
+    reader = threading.Thread(target=rx_worker, daemon=True)
+    reader.start()
+
+    t0 = time.perf_counter()
+    try:
+        ser.write(payload)
+        ser.flush()
+        tx_elapsed = time.perf_counter() - t0
+
+        drain_deadline = time.monotonic() + timeout_s
+        last_len = 0
+        while time.monotonic() < drain_deadline:
+            with rx_lock:
+                cur_len = len(rx_buf)
+            if cur_len >= blast_bytes:
+                break
+            if cur_len != last_len:
+                last_len = cur_len
+                drain_deadline = time.monotonic() + timeout_s
+            time.sleep(0.02)
+    finally:
+        stop_event.set()
+        reader.join(timeout=1.0)
+
+    total_elapsed = time.perf_counter() - t0
+    rx = bytes(rx_buf)
+    bps = (len(rx) * 8.0) / total_elapsed
+
+    if rx == payload:
+        print(
+            f"  [PASS] Blast {blast_bytes} B (TX {tx_elapsed:.2f} s, total {total_elapsed:.2f} s): "
+            f"0 drops, {bps / 1000.0:.2f} kbps ({(bps / baud) * 100.0:.1f}% of {baud} baud)"
+        )
+        return True
+
+    print(
+        f"  [FAIL] Blast {blast_bytes} B: got {len(rx)} B "
+        f"(dropped {blast_bytes - len(rx)} B, first mismatch at byte {_first_diff(payload, rx)})"
+    )
+    return False
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Correctness & performance test for wireless_uart (Peripheral TX<->RX loopback)."
@@ -188,6 +253,7 @@ def main() -> int:
     parser.add_argument("--baud", type=int, default=115200, help="UART0 baud rate (default: 115200)")
     parser.add_argument("--pings", type=int, default=50, help="Number of RTT pings (default: 50)")
     parser.add_argument("--duration", type=float, default=60.0, help="Seconds for sustained bps test (default: 60, 0=skip)")
+    parser.add_argument("--blast-bytes", type=int, default=32768, help="Bytes for zero-wait blast stress test (default: 32768, 0=skip)")
     parser.add_argument("--timeout", type=float, default=5.0, help="Per-step read timeout in seconds (default: 5.0)")
     args = parser.parse_args()
 
@@ -224,6 +290,10 @@ def main() -> int:
         if args.duration > 0:
             print(f"\n3. Sustained throughput test ({args.duration:.0f}s):")
             ok = run_sustained_duration_test(ser, args.duration, args.baud, args.timeout) and ok
+
+        if args.blast_bytes > 0:
+            print(f"\n4. Zero-wait blast stress test ({args.blast_bytes} B):")
+            ok = run_blast_test(ser, args.blast_bytes, args.baud, args.timeout) and ok
 
     print(f"\nResult: {'ALL PASSED' if ok else 'FAILED'}")
     return 0 if ok else 1

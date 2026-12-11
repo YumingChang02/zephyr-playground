@@ -10,7 +10,7 @@
 LOG_MODULE_REGISTER(uart_bridge, LOG_LEVEL_INF);
 
 #define UART_BRIDGE_NODE DT_NODELABEL(uart0)
-#define UART_RB_SIZE 2048
+#define UART_RB_SIZE CONFIG_APP_UART_RB_SIZE
 #define UART_BLE_CHUNK_MAX 240
 #define UART_RX_IDLE_FLUSH_MS 8
 
@@ -21,6 +21,8 @@ RING_BUF_DECLARE(uart_tx_rb, UART_RB_SIZE);
 
 static uart_bridge_rx_cb_t app_rx_cb;
 static struct uart_bridge_stats stats;
+static uint32_t rx_peak_used;
+static uint32_t tx_peak_used;
 static struct k_work_delayable rx_flush_work;
 
 static void rx_flush_handler(struct k_work *work)
@@ -52,13 +54,17 @@ static void uart_isr(const struct device *dev, void *user_data)
 
 			if (recv_len > 0) {
 				uint32_t put = ring_buf_put(&uart_rx_rb, buf, (uint32_t)recv_len);
+				uint32_t used = ring_buf_size_get(&uart_rx_rb);
 
+				if (used > rx_peak_used) {
+					rx_peak_used = used;
+				}
 				stats.rx_bytes += put;
 				if (put < (uint32_t)recv_len) {
 					stats.rx_drops += ((uint32_t)recv_len - put);
 				}
 
-				if (ring_buf_size_get(&uart_rx_rb) >= UART_BLE_CHUNK_MAX) {
+				if (used >= UART_BLE_CHUNK_MAX) {
 					k_work_reschedule(&rx_flush_work, K_NO_WAIT);
 				} else {
 					k_work_reschedule(&rx_flush_work,
@@ -149,6 +155,11 @@ size_t uart_bridge_write(const uint8_t *data, size_t len)
 	}
 
 	uint32_t put = ring_buf_put(&uart_tx_rb, data, (uint32_t)len);
+	uint32_t used = ring_buf_size_get(&uart_tx_rb);
+
+	if (used > tx_peak_used) {
+		tx_peak_used = used;
+	}
 
 	if (put < (uint32_t)len) {
 		stats.tx_drops += ((uint32_t)len - put);
@@ -168,6 +179,16 @@ size_t uart_bridge_write(const uint8_t *data, size_t len)
 void uart_bridge_get_stats(struct uart_bridge_stats *out)
 {
 	if (out) {
+		uint32_t rx_cur = ring_buf_size_get(&uart_rx_rb);
+		uint32_t tx_cur = ring_buf_size_get(&uart_tx_rb);
+		uint32_t rx_max = (rx_peak_used > rx_cur) ? rx_peak_used : rx_cur;
+		uint32_t tx_max = (tx_peak_used > tx_cur) ? tx_peak_used : tx_cur;
+
+		rx_peak_used = rx_cur;
+		tx_peak_used = tx_cur;
+
 		*out = stats;
+		out->rx_buf_pct = (uint8_t)((rx_max * 100U) / UART_RB_SIZE);
+		out->tx_buf_pct = (uint8_t)((tx_max * 100U) / UART_RB_SIZE);
 	}
 }
