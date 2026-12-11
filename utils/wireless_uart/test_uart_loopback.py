@@ -14,6 +14,7 @@ import argparse
 import os
 import statistics
 import sys
+import threading
 import time
 from typing import Tuple
 
@@ -141,6 +142,92 @@ def run_throughput_test(
     return True
 
 
+def run_sustained_duration_test(
+    ser: serial.Serial, duration_s: float, baud: int, timeout_s: float
+) -> bool:
+    """Continuously stream bytes for duration_s seconds and report average bps."""
+    if duration_s <= 0:
+        return True
+
+    ser.reset_input_buffer()
+    ser.reset_output_buffer()
+
+    tx_buf = bytearray()
+    rx_buf = bytearray()
+    stop_event = threading.Event()
+    rx_lock = threading.Lock()
+
+    def rx_worker() -> None:
+        while not stop_event.is_set():
+            waiting = ser.in_waiting
+            data = ser.read(waiting if waiting > 0 else 1)
+            if data:
+                with rx_lock:
+                    rx_buf.extend(data)
+
+    reader = threading.Thread(target=rx_worker, daemon=True)
+    reader.start()
+
+    chunk_size = 240
+    t_start = time.perf_counter()
+    t_end = t_start + duration_s
+    last_report = t_start
+    last_rx_count = 0
+
+    try:
+        while time.perf_counter() < t_end:
+            chunk = os.urandom(chunk_size)
+            tx_buf.extend(chunk)
+            ser.write(chunk)
+
+            now = time.perf_counter()
+            if now - last_report >= 10.0:
+                with rx_lock:
+                    cur_rx = len(rx_buf)
+                delta_b = cur_rx - last_rx_count
+                dt = now - last_report
+                inst_kbps = (delta_b * 8.0) / dt / 1000.0
+                print(
+                    f"    [{now - t_start:5.1f}s] TX={len(tx_buf)} B, "
+                    f"RX={cur_rx} B, interval={inst_kbps:.2f} kbps"
+                )
+                last_report = now
+                last_rx_count = cur_rx
+
+        ser.flush()
+        tx_elapsed = time.perf_counter() - t_start
+
+        drain_deadline = time.monotonic() + timeout_s
+        while time.monotonic() < drain_deadline:
+            with rx_lock:
+                if len(rx_buf) >= len(tx_buf):
+                    break
+            time.sleep(0.02)
+    finally:
+        stop_event.set()
+        reader.join(timeout=1.0)
+
+    total_elapsed = time.perf_counter() - t_start
+    rx = bytes(rx_buf)
+    tx = bytes(tx_buf)
+
+    if rx != tx:
+        print(
+            f"  [FAIL] Sustained {duration_s:.0f}s stream: sent {len(tx)} B, got {len(rx)} B "
+            f"(first mismatch at byte {_first_diff(tx, rx)})"
+        )
+        return False
+
+    avg_bps = (len(tx) * 8.0) / total_elapsed
+    wire_eff = (avg_bps / baud) * 100.0
+    print(
+        f"  [PASS] Sustained {total_elapsed:.2f} s (TX {tx_elapsed:.2f} s): "
+        f"{len(tx)} B verified -> avg {len(tx) / total_elapsed:.0f} B/s "
+        f"({avg_bps / 1000.0:.2f} kbps, {wire_eff:.1f}% of {baud} baud)"
+    )
+    return True
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Correctness & performance test for wireless_uart (Peripheral TX<->RX loopback)."
@@ -148,8 +235,9 @@ def main() -> int:
     parser.add_argument("--port", required=True, help="Serial port wired to Central UART0")
     parser.add_argument("--baud", type=int, default=115200, help="UART0 baud rate (default: 115200)")
     parser.add_argument("--pings", type=int, default=50, help="Number of RTT pings (default: 50)")
-    parser.add_argument("--bytes", type=int, default=32768, help="Bytes for throughput test (default: 32768)")
-    parser.add_argument("--timeout", type=float, default=60.0, help="Per-step read timeout in seconds (default: 5.0)")
+    parser.add_argument("--bytes", type=int, default=32768, help="Bytes for burst throughput test (default: 32768)")
+    parser.add_argument("--duration", type=float, default=60.0, help="Seconds for continuous sustained bps test (default: 60, 0=skip)")
+    parser.add_argument("--timeout", type=float, default=5.0, help="Per-step read timeout in seconds (default: 5.0)")
     args = parser.parse_args()
 
     print(f"Opening {args.port} at {args.baud} baud...")
@@ -182,8 +270,12 @@ def main() -> int:
         print("\n2. Round-trip latency test:")
         ok = run_latency_test(ser, args.pings, args.timeout) and ok
 
-        print("\n3. Sustained throughput test:")
+        print("\n3. Burst throughput test:")
         ok = run_throughput_test(ser, args.bytes, args.baud, args.timeout) and ok
+
+        if args.duration > 0:
+            print(f"\n4. Continuous sustained throughput test ({args.duration:.0f}s):")
+            ok = run_sustained_duration_test(ser, args.duration, args.baud, args.timeout) and ok
 
     print(f"\nResult: {'ALL PASSED' if ok else 'FAILED'}")
     return 0 if ok else 1
