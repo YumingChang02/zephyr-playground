@@ -376,7 +376,7 @@ def main() -> int:
     parser.add_argument("--baud", type=int, default=115200, help="UART0 baud rate (default: 115200)")
     parser.add_argument("--pings", type=int, default=50, help="Number of RTT pings (default: 50)")
     parser.add_argument("--duration", type=float, default=15.0, help="Seconds per sustained sweep step (default: 15, 0=skip)")
-    parser.add_argument("--inflight", type=int, nargs="+", default=[1024, 2048, 4096, 8192], help="Max-inflight window sizes to sweep (default: 1024 2048 4096 8192)")
+    parser.add_argument("--inflight", type=int, nargs="+", default=[1024, 2048, 4096, 8192, 16384], help="Max-inflight window sizes to sweep (default: 1024 2048 4096 8192)")
     parser.add_argument("--blast-kilobytes", type=int, default=1024, help="Kilobytes for zero-wait blast stress test (default: 1024, 0=skip)")
     parser.add_argument("--full-unicode", action="store_true", help="Sweep all valid Unicode scalar values (U+0000..U+10FFFF) in UTF-8/16LE/32BE")
     parser.add_argument("--unicode-stride", type=int, default=1, help="Code point stride for --full-unicode (default: 1 = every code point)")
@@ -413,15 +413,20 @@ def main() -> int:
         print("\n2. Round-trip latency test:")
         ok = run_latency_test(ser, args.pings, args.timeout) and ok
 
+        best_inflight = 2048
         if args.duration > 0:
             print(f"\n3. Sustained throughput sweep ({args.duration:.0f}s per window: {args.inflight}):")
             sweep_results = []
+            best_kbps = -1.0
             for win in args.inflight:
                 passed, kbps, nbytes = run_sustained_duration_test(
                     ser, args.duration, args.baud, args.timeout, max_inflight=win
                 )
                 sweep_results.append((win, passed, kbps, nbytes))
                 ok = ok and passed
+                if passed and kbps > best_kbps:
+                    best_kbps = kbps
+                    best_inflight = win
                 time.sleep(0.2)
 
             print("\n   Sweep Summary:")
@@ -434,9 +439,8 @@ def main() -> int:
             ok = run_blast_test(ser, args.blast_kilobytes * 1024, args.baud, args.timeout) and ok
 
         if args.full_unicode:
-            win = args.inflight[0] if args.inflight else 4096
-            print(f"\n5. Full Unicode sweep (UTF-8 / UTF-16LE / UTF-32BE, max-inflight={win} B):")
-            ok = run_unicode_sweep(ser, args.baud, args.timeout, win, args.unicode_stride) and ok
+            print(f"\n5. Full Unicode sweep (UTF-8 / UTF-16LE / UTF-32BE, max-inflight={best_inflight} B):")
+            ok = run_unicode_sweep(ser, args.baud, args.timeout, best_inflight, args.unicode_stride) and ok
 
     print(f"\nResult: {'ALL PASSED' if ok else 'FAILED'}")
     return 0 if ok else 1
