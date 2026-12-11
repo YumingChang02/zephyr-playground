@@ -72,7 +72,7 @@ static void uart_isr(const struct device *dev, void *user_data)
 				int sent = uart_fifo_fill(dev, buf, len);
 
 				if (sent > 0) {
-					ring_buf_get(&uart_tx_rb, NULL, (uint32_t)sent);
+					ring_buf_get(&uart_tx_rb, buf, (uint32_t)sent);
 					stats.tx_bytes += (uint32_t)sent;
 				}
 			}
