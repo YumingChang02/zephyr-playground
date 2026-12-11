@@ -1,16 +1,50 @@
-/*
- * Shared Wireless UART Overlay (ESP32-C6-LCD-1.47 & ESP32-S3-GEEK)
- *
- * Both boards already configure:
- * - zephyr,console = &usb_serial (USB Serial/JTAG for logging)
- * - &uart0 (data UART: GPIO16/17 on C6, GPIO43/44 on S3-GEEK)
- * - sw0 alias (GPIO9 on C6, GPIO0 on S3-GEEK)
- * - &esp32_bt_hci and &wifi
- */
+#include <zephyr/dt-bindings/pinctrl/esp32c6-pinctrl.h>
+#include <zephyr/dt-bindings/display/panel.h>
+#include <zephyr/dt-bindings/mipi_dbi/mipi_dbi.h>
 
 / {
 	aliases {
-		data-uart = &uart0;
+		lcd-bl = &lcd_backlight;
+	};
+
+	chosen {
+		zephyr,display = &st7789v;
+	};
+
+	mipi_dbi {
+		compatible = "zephyr,mipi-dbi-spi";
+		spi-dev = <&spi2>;
+		dc-gpios = <&gpio0 15 GPIO_ACTIVE_HIGH>;
+		reset-gpios = <&gpio0 21 GPIO_ACTIVE_LOW>;
+		write-only;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		st7789v: st7789v@0 {
+			compatible = "sitronix,st7789v";
+			reg = <0>;
+			mipi-max-frequency = <DT_FREQ_M(40)>;
+			mipi-mode = "MIPI_DBI_MODE_SPI_4WIRE";
+			width = <320>;
+			height = <172>;
+			x-offset = <0>;
+			y-offset = <34>;
+			vcom = <0x19>;
+			gctrl = <0x35>;
+			vrhs = <0x12>;
+			vdvs = <0x20>;
+			mdac = <0xa0>;
+			lcm = <0x2c>;
+			pixel-format = <PANEL_PIXEL_FORMAT_RGB_565>;
+			gamma = <0x01>;
+			porch-param = [0c 0c 00 33 33];
+			cmd2en-param = [5a 69 02 01];
+			pwctrl1-param = [a4 a1];
+			pvgam-param = [d0 04 0d 11 13 2b 3f 54 4c 18 0d 0b 1f 23];
+			nvgam-param = [d0 04 0c 11 13 2c 3f 44 51 2f 1f 1f 20 23];
+			ram-param = [00 f0];
+			rgb-param = [cd 08 14];
+		};
 	};
 };
 
@@ -21,4 +55,26 @@
 &uart0 {
 	status = "okay";
 	current-speed = <115200>;
+};
+
+&pinctrl {
+	spim2_default: spim2_default {
+		group1 {
+			pinmux = <SPIM2_SCLK_GPIO7>,
+				 <SPIM2_MOSI_GPIO6>;
+		};
+		group2 {
+			pinmux = <SPIM2_MISO_GPIO5>;
+			bias-pull-up;
+		};
+	};
+};
+
+&spi2 {
+	#address-cells = <1>;
+	#size-cells = <0>;
+	status = "okay";
+	pinctrl-0 = <&spim2_default>;
+	pinctrl-names = "default";
+	cs-gpios = <&gpio0 14 GPIO_ACTIVE_LOW>;
 };
