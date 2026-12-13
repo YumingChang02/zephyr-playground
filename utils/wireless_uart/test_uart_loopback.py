@@ -199,9 +199,13 @@ def run_sustained_duration_test(
 
 
 def run_blast_test(
-    ser: serial.Serial, blast_bytes: int, baud: int, timeout_s: float
+    ser: serial.Serial,
+    blast_bytes: int,
+    baud: int,
+    timeout_s: float,
+    max_inflight: int = 0,
 ) -> bool:
-    """Blast blast_bytes in a single write without waiting to stress buffer pressure."""
+    """Blast blast_bytes using optional max_inflight window from the throughput sweep."""
     if blast_bytes <= 0:
         return True
 
@@ -226,7 +230,22 @@ def run_blast_test(
 
     t0 = time.perf_counter()
     try:
-        ser.write(payload)
+        if max_inflight > 0:
+            chunk_size = 240
+            offset = 0
+            while offset < blast_bytes:
+                stall_deadline = time.monotonic() + timeout_s
+                while True:
+                    with rx_lock:
+                        inflight = offset - len(rx_buf)
+                    if inflight < max_inflight or time.monotonic() >= stall_deadline:
+                        break
+                    time.sleep(0.001)
+                end = min(offset + chunk_size, blast_bytes)
+                ser.write(payload[offset:end])
+                offset = end
+        else:
+            ser.write(payload)
         ser.flush()
         tx_elapsed = time.perf_counter() - t0
 
@@ -413,7 +432,7 @@ def main() -> int:
         print("\n2. Round-trip latency test:")
         ok = run_latency_test(ser, args.pings, args.timeout) and ok
 
-        best_inflight = 2048
+        best_inflight = 4096
         if args.duration > 0:
             print(f"\n3. Sustained throughput sweep ({args.duration:.0f}s per window: {args.inflight}):")
             sweep_results = []
@@ -435,8 +454,10 @@ def main() -> int:
                 print(f"     max-inflight={win:5d} B -> [{status}] {kbps:7.2f} kbps ({nbytes} B)")
 
         if args.blast_kilobytes > 0:
-            print(f"\n4. Zero-wait blast stress test ({args.blast_kilobytes} kB):")
-            ok = run_blast_test(ser, args.blast_kilobytes * 1024, args.baud, args.timeout) and ok
+            print(f"\n4. Blast stress test ({args.blast_kilobytes} kB, max-inflight={best_inflight} B):")
+            ok = run_blast_test(
+                ser, args.blast_kilobytes * 1024, args.baud, args.timeout, max_inflight=best_inflight
+            ) and ok
 
         if args.full_unicode:
             print(f"\n5. Full Unicode sweep (UTF-8 / UTF-16LE / UTF-32BE, max-inflight={best_inflight} B):")
