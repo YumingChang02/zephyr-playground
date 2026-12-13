@@ -32,8 +32,7 @@ static int cmd_wuart_status(const struct shell *sh, size_t argc, char **argv)
 		    ble.ready ? "Ready" : (ble.connected ? "Connected" : "Idle"));
 	shell_print(sh, "mtu=%u", ble.mtu);
 	shell_print(sh, "pkt_size=%u", ble.pkt_size);
-	shell_print(sh, "conn_ms=%u", ble.conn_interval_ms);
-	shell_print(sh, "conn_tier=%u (0:7.5-15ms 1:15-30ms 2:30-50ms)", ble.conn_tier);
+	shell_print(sh, "pkt_tier=%u (0:234B 1:128B 2:64B)", ble.pkt_tier);
 	shell_print(sh, "tx_win=%u", ble_uart_get_tx_win());
 	shell_print(sh, "retry_pct=%u", ble.retry_pct);
 	shell_print(sh, "retry_hi=%u", rhi);

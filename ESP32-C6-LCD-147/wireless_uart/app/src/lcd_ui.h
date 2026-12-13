@@ -20,8 +20,7 @@ struct lcd_ui_state {
 	uint8_t buf_pct;
 	uint8_t drop_pct;
 	uint8_t retry_pct;
-	uint8_t conn_tier;
-	uint16_t conn_interval_ms;
+	uint8_t pkt_tier;
 	uint16_t pkt_size;
 };
 

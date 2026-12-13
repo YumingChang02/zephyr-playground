@@ -18,9 +18,8 @@ struct ble_uart_status {
 	char peer_addr[30];
 	char bonded_addr[30];
 	uint16_t mtu;
-	uint16_t conn_interval_ms;
 	uint16_t pkt_size;
-	uint8_t conn_tier;
+	uint8_t pkt_tier;
 	uint8_t retry_pct;
 };
 
@@ -81,8 +80,8 @@ void ble_uart_get_adapt_thresholds(uint8_t *hi_pct, uint8_t *lo_pct);
 void ble_uart_get_pkt_counts(uint32_t *tx_pkts, uint32_t *retx_pkts);
 
 /**
- * @brief Periodically adapt BLE connection interval tier using EMA retry percentage.
+ * @brief Periodically adapt BLE packet-size tier using EMA loss/retry percentage.
  */
-void ble_uart_adapt_step(uint8_t ema_retry_pct);
+void ble_uart_adapt_step(uint8_t ema_loss_pct);
 
 #endif /* BLE_UART_H_ */

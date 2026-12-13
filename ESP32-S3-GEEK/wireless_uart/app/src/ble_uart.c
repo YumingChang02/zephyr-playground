@@ -29,10 +29,13 @@ LOG_MODULE_REGISTER(ble_uart, LOG_LEVEL_INF);
 #define WUART_MAX_RETRIES 6U
 #define WUART_ADAPT_COOLDOWN_MS 10000
 
-static const struct bt_le_conn_param conn_param_tiers[] = {
-	BT_LE_CONN_PARAM_INIT(6, 12, 0, 400),   /* Tier 0: 7.5 - 15 ms (fast) */
-	BT_LE_CONN_PARAM_INIT(12, 24, 0, 400),  /* Tier 1: 15 - 30 ms (relaxed) */
-	BT_LE_CONN_PARAM_INIT(24, 40, 0, 400),  /* Tier 2: 30 - 50 ms (conservative) */
+static const struct bt_le_conn_param fast_conn_param =
+	BT_LE_CONN_PARAM_INIT(6, 12, 0, 400); /* 7.5 - 15 ms */
+
+static const uint16_t pkt_size_tiers[] = {
+	234U, /* Tier 0: Full MTU payload (green) */
+	128U, /* Tier 1: Medium payload (yellow) */
+	64U,  /* Tier 2: Small payload for noisy 2.4 GHz (red) */
 };
 
 struct wuart_tx_slot {
@@ -54,25 +57,14 @@ static uint16_t rx_expected_seq;
 static bool rx_has_ack;
 static uint32_t tx_pkt_total;
 static uint32_t tx_retx_total;
-static uint16_t conn_interval_ms = 30U;
-static uint8_t conn_tier;
+static uint16_t conn_interval_ms = 15U;
+static uint8_t pkt_tier;
 static uint8_t adapt_retry_hi = 15U;
 static uint8_t adapt_retry_lo = 2U;
 static int64_t last_adapt_ms;
 static struct k_work_delayable retx_work;
 static enum app_ble_role active_role;
 static struct bt_conn *active_conn;
-
-static uint8_t tier_from_interval_ms(uint16_t ms)
-{
-	if (ms <= 15U) {
-		return 0U;
-	}
-	if (ms <= 30U) {
-		return 1U;
-	}
-	return 2U;
-}
 
 static uint32_t get_retx_timeout_ms(void)
 {
@@ -87,9 +79,9 @@ static uint32_t get_retx_timeout_ms(void)
 	return ms;
 }
 
-void ble_uart_adapt_step(uint8_t ema_retry_pct)
+void ble_uart_adapt_step(uint8_t ema_loss_pct)
 {
-	if (!active_conn || active_role != APP_BLE_ROLE_CENTRAL) {
+	if (!active_conn) {
 		return;
 	}
 
@@ -103,30 +95,30 @@ void ble_uart_adapt_step(uint8_t ema_retry_pct)
 	uint32_t pkts = tx_pkt_total;
 	uint8_t hi = adapt_retry_hi;
 	uint8_t lo = adapt_retry_lo;
+	uint8_t cur = pkt_tier;
 	k_mutex_unlock(&arq_lock);
 
 	if (pkts < 10U) {
 		return;
 	}
 
-	uint8_t next_tier = conn_tier;
+	uint8_t next_tier = cur;
 
-	if (ema_retry_pct >= hi && conn_tier < ARRAY_SIZE(conn_param_tiers) - 1U) {
-		next_tier = conn_tier + 1U;
-	} else if (ema_retry_pct <= lo && conn_tier > 0U) {
-		next_tier = conn_tier - 1U;
+	if (ema_loss_pct >= hi && cur < ARRAY_SIZE(pkt_size_tiers) - 1U) {
+		next_tier = cur + 1U;
+	} else if (ema_loss_pct <= lo && cur > 0U) {
+		next_tier = cur - 1U;
 	}
 
-	if (next_tier != conn_tier) {
-		int err = bt_conn_le_param_update(active_conn, &conn_param_tiers[next_tier]);
+	if (next_tier != cur) {
+		k_mutex_lock(&arq_lock, K_FOREVER);
+		pkt_tier = next_tier;
+		k_mutex_unlock(&arq_lock);
 
 		last_adapt_ms = now;
-		if (err == 0) {
-			conn_tier = next_tier;
-			LOG_INF("BLE conn interval %s -> tier %u (ema_retry=%u%%)",
-				next_tier > 0 ? "relaxed" : "tightened",
-				next_tier, ema_retry_pct);
-		}
+		LOG_INF("BLE pkt size %s -> tier %u (%u B, loss=%u%%)",
+			next_tier > cur ? "decreased" : "increased",
+			next_tier, pkt_size_tiers[next_tier], ema_loss_pct);
 	}
 }
 
@@ -618,7 +610,7 @@ static void scan_cb(const bt_addr_le_t *addr, int8_t rssi, uint8_t type,
 	}
 
 	err = bt_conn_le_create(addr, BT_CONN_LE_CREATE_CONN,
-				&conn_param_tiers[0], &active_conn);
+				&fast_conn_param, &active_conn);
 	if (err) {
 		LOG_ERR("bt_conn_le_create failed: %d", err);
 		k_work_submit(&restart_role_work);
@@ -710,16 +702,15 @@ static void connected_cb(struct bt_conn *conn, uint8_t err)
 
 	LOG_INF("BLE connected: %s", addr_str);
 	arq_reset();
-	conn_tier = 0;
+	pkt_tier = 0;
 	last_adapt_ms = k_uptime_get();
 
 	struct bt_conn_info info;
 
 	if (bt_conn_get_info(conn, &info) == 0 && info.type == BT_CONN_TYPE_LE) {
 		conn_interval_ms = (uint16_t)(info.le.interval_us / 1000U);
-		conn_tier = tier_from_interval_ms(conn_interval_ms);
-		LOG_INF("BLE conn interval: %u ms (tier=%u, retx=%u ms)",
-			conn_interval_ms, conn_tier, get_retx_timeout_ms());
+		LOG_INF("BLE conn interval: %u ms (retx=%u ms)",
+			conn_interval_ms, get_retx_timeout_ms());
 	}
 
 	if (active_role == APP_BLE_ROLE_CENTRAL) {
@@ -778,9 +769,8 @@ static void le_param_updated_cb(struct bt_conn *conn, uint16_t interval,
 	ARG_UNUSED(timeout);
 
 	conn_interval_ms = (uint16_t)((interval * 5U) / 4U);
-	conn_tier = tier_from_interval_ms(conn_interval_ms);
-	LOG_INF("BLE conn interval updated: %u ms (tier=%u, retx=%u ms)",
-		conn_interval_ms, conn_tier, get_retx_timeout_ms());
+	LOG_INF("BLE conn interval updated: %u ms (retx=%u ms)",
+		conn_interval_ms, get_retx_timeout_ms());
 }
 
 BT_CONN_CB_DEFINE(conn_callbacks) = {
@@ -1009,13 +999,11 @@ void ble_uart_get_status(struct ble_uart_status *out)
 		bt_addr_le_to_str(bt_conn_get_dst(active_conn),
 				  out->peer_addr, sizeof(out->peer_addr));
 		out->mtu = bt_gatt_get_mtu(active_conn);
-		out->conn_interval_ms = conn_interval_ms;
-		out->conn_tier = conn_tier;
+		out->pkt_tier = pkt_tier;
 	} else {
 		strncpy(out->peer_addr, "Disconnected", sizeof(out->peer_addr));
 		out->mtu = 23;
-		out->conn_interval_ms = 0;
-		out->conn_tier = 0;
+		out->pkt_tier = 0;
 	}
 	out->pkt_size = (uint16_t)ble_uart_max_payload();
 
@@ -1046,7 +1034,11 @@ size_t ble_uart_max_payload(void)
 		att_payload = WUART_PKT_MAX;
 	}
 
-	return (att_payload > WUART_HDR_SIZE) ? (att_payload - WUART_HDR_SIZE) : 1U;
+	size_t mtu_max = (att_payload > WUART_HDR_SIZE) ? (att_payload - WUART_HDR_SIZE) : 1U;
+	uint8_t tier = (pkt_tier < ARRAY_SIZE(pkt_size_tiers)) ? pkt_tier : 0U;
+	size_t tier_cap = pkt_size_tiers[tier];
+
+	return (mtu_max < tier_cap) ? mtu_max : tier_cap;
 }
 
 int ble_uart_set_tx_win(uint8_t win)

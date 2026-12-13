@@ -213,8 +213,9 @@ int main(void)
 
 		uint8_t drop_pct = (uint8_t)((ema_drop_q8 + 128) >> 8);
 		uint8_t retry_pct = (uint8_t)((ema_retry_q8 + 128) >> 8);
+		uint8_t loss_pct = (drop_pct > retry_pct) ? drop_pct : retry_pct;
 
-		ble_uart_adapt_step(retry_pct);
+		ble_uart_adapt_step(loss_pct);
 
 		uint8_t buf_pct = (ustats.rx_buf_pct > ustats.tx_buf_pct)
 					  ? ustats.rx_buf_pct
@@ -234,8 +235,7 @@ int main(void)
 			.buf_pct = buf_pct,
 			.drop_pct = drop_pct,
 			.retry_pct = retry_pct,
-			.conn_tier = ble.conn_tier,
-			.conn_interval_ms = ble.conn_interval_ms,
+			.pkt_tier = ble.pkt_tier,
 			.pkt_size = ble.pkt_size,
 		};
 

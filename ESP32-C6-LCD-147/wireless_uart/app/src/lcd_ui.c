@@ -214,7 +214,6 @@ void lcd_ui_update(const struct lcd_ui_state *state)
 	char baud_line[32];
 	char tx_line[32];
 	char rx_line[32];
-	char ci_str[12];
 	char pkt_str[12];
 	char buf_line[20];
 	char err_line[24];
@@ -228,11 +227,6 @@ void lcd_ui_update(const struct lcd_ui_state *state)
 	snprintf(baud_line, sizeof(baud_line), "UART0: %u 8N1", state->uart_baudrate);
 	format_bps(tx_line, sizeof(tx_line), "TX", state->tx_bps);
 	format_bps(rx_line, sizeof(rx_line), "RX", state->rx_bps);
-	if (state->conn_interval_ms > 0U) {
-		snprintf(ci_str, sizeof(ci_str), "%ums", state->conn_interval_ms);
-	} else {
-		snprintf(ci_str, sizeof(ci_str), "--ms");
-	}
 	snprintf(pkt_str, sizeof(pkt_str), "%uB", state->pkt_size);
 	snprintf(buf_line, sizeof(buf_line), buf_alert ? "BUF!%u%%" : "BUF:%u%%", pct);
 	snprintf(err_line, sizeof(err_line), "D:%u%% R:%u%%", dpct, rpct);
@@ -282,15 +276,14 @@ void lcd_ui_update(const struct lcd_ui_state *state)
 		int box_gap = (meta_scale == 2) ? 3 : 2;
 		int boxes_w = 3 * box_w + 2 * box_gap;
 		int boxes_x = (int)lcd_w - boxes_w - 8;
-		int ci_x = boxes_x - (int)strlen(ci_str) * meta_char_w - ((meta_scale == 2) ? 6 : 4);
-		int pkt_x = (int)lcd_w - (int)strlen(pkt_str) * meta_char_w - 8;
+		int pkt_x = boxes_x - (int)strlen(pkt_str) * meta_char_w - ((meta_scale == 2) ? 6 : 4);
 
 		uint16_t tier_col = muted;
 
 		if (state->ble_connected) {
-			if (state->conn_tier == 0U) {
+			if (state->pkt_tier == 0U) {
 				tier_col = green;
-			} else if (state->conn_tier == 1U) {
+			} else if (state->pkt_tier == 1U) {
 				tier_col = amber;
 			} else {
 				tier_col = red;
@@ -299,11 +292,12 @@ void lcd_ui_update(const struct lcd_ui_state *state)
 
 		strip_fill_rect(y0, 0, y_div, lcd_w, 1, line_c);
 		strip_draw_text(y0, 8, y_tx, tx_line, white, 2);
-		strip_draw_text(y0, ci_x, y_tx + meta_y_off, ci_str, tier_col, meta_scale);
+		strip_draw_text(y0, 8, y_rx, rx_line, cyan, 2);
+		strip_draw_text(y0, pkt_x, y_rx + meta_y_off, pkt_str, tier_col, meta_scale);
 		for (int t = 0; t < 3; t++) {
 			int bx = boxes_x + t * (box_w + box_gap);
-			int by = y_tx + meta_y_off;
-			bool active = state->ble_connected && ((int)state->conn_tier == t);
+			int by = y_rx + meta_y_off;
+			bool active = state->ble_connected && ((int)state->pkt_tier == t);
 
 			strip_fill_rect(y0, bx, by, box_w, box_h,
 					active ? tier_col : line_c);
@@ -312,8 +306,6 @@ void lcd_ui_update(const struct lcd_ui_state *state)
 						box_w - 2, box_h - 2, bg);
 			}
 		}
-		strip_draw_text(y0, 8, y_rx, rx_line, cyan, 2);
-		strip_draw_text(y0, pkt_x, y_rx + meta_y_off, pkt_str, muted, meta_scale);
 
 		int err_x = (int)lcd_w - (int)strlen(err_line) * meta_char_w - 8;
 
