@@ -63,6 +63,17 @@ static struct k_work_delayable retx_work;
 static enum app_ble_role active_role;
 static struct bt_conn *active_conn;
 
+static uint8_t tier_from_interval_ms(uint16_t ms)
+{
+	if (ms <= 15U) {
+		return 0U;
+	}
+	if (ms <= 30U) {
+		return 1U;
+	}
+	return 2U;
+}
+
 static uint32_t get_retx_timeout_ms(void)
 {
 	uint32_t ms = (uint32_t)conn_interval_ms * WUART_RETX_CI_MULT;
@@ -706,8 +717,9 @@ static void connected_cb(struct bt_conn *conn, uint8_t err)
 
 	if (bt_conn_get_info(conn, &info) == 0 && info.type == BT_CONN_TYPE_LE) {
 		conn_interval_ms = (uint16_t)(info.le.interval_us / 1000U);
-		LOG_INF("BLE conn interval: %u ms (retx=%u ms)",
-			conn_interval_ms, get_retx_timeout_ms());
+		conn_tier = tier_from_interval_ms(conn_interval_ms);
+		LOG_INF("BLE conn interval: %u ms (tier=%u, retx=%u ms)",
+			conn_interval_ms, conn_tier, get_retx_timeout_ms());
 	}
 
 	if (active_role == APP_BLE_ROLE_CENTRAL) {
@@ -766,8 +778,9 @@ static void le_param_updated_cb(struct bt_conn *conn, uint16_t interval,
 	ARG_UNUSED(timeout);
 
 	conn_interval_ms = (uint16_t)((interval * 5U) / 4U);
-	LOG_INF("BLE conn interval updated: %u ms (retx=%u ms)",
-		conn_interval_ms, get_retx_timeout_ms());
+	conn_tier = tier_from_interval_ms(conn_interval_ms);
+	LOG_INF("BLE conn interval updated: %u ms (tier=%u, retx=%u ms)",
+		conn_interval_ms, conn_tier, get_retx_timeout_ms());
 }
 
 BT_CONN_CB_DEFINE(conn_callbacks) = {

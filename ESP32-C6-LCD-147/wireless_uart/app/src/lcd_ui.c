@@ -285,16 +285,28 @@ void lcd_ui_update(const struct lcd_ui_state *state)
 		int ci_x = boxes_x - (int)strlen(ci_str) * meta_char_w - ((meta_scale == 2) ? 6 : 4);
 		int pkt_x = (int)lcd_w - (int)strlen(pkt_str) * meta_char_w - 8;
 
+		uint16_t tier_col = muted;
+
+		if (state->ble_connected) {
+			if (state->conn_tier == 0U) {
+				tier_col = green;
+			} else if (state->conn_tier == 1U) {
+				tier_col = amber;
+			} else {
+				tier_col = red;
+			}
+		}
+
 		strip_fill_rect(y0, 0, y_div, lcd_w, 1, line_c);
 		strip_draw_text(y0, 8, y_tx, tx_line, white, 2);
-		strip_draw_text(y0, ci_x, y_tx + meta_y_off, ci_str, amber, meta_scale);
+		strip_draw_text(y0, ci_x, y_tx + meta_y_off, ci_str, tier_col, meta_scale);
 		for (int t = 0; t < 3; t++) {
 			int bx = boxes_x + t * (box_w + box_gap);
 			int by = y_tx + meta_y_off;
 			bool active = state->ble_connected && ((int)state->conn_tier == t);
 
 			strip_fill_rect(y0, bx, by, box_w, box_h,
-					active ? amber : line_c);
+					active ? tier_col : line_c);
 			if (!active && box_w > 2 && box_h > 2) {
 				strip_fill_rect(y0, bx + 1, by + 1,
 						box_w - 2, box_h - 2, bg);
