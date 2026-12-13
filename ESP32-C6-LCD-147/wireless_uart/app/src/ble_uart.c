@@ -1000,10 +1000,12 @@ void ble_uart_get_status(struct ble_uart_status *out)
 				  out->peer_addr, sizeof(out->peer_addr));
 		out->mtu = bt_gatt_get_mtu(active_conn);
 		out->conn_interval_ms = conn_interval_ms;
+		out->conn_tier = conn_tier;
 	} else {
 		strncpy(out->peer_addr, "Disconnected", sizeof(out->peer_addr));
 		out->mtu = 23;
 		out->conn_interval_ms = 0;
+		out->conn_tier = 0;
 	}
 	out->pkt_size = (uint16_t)ble_uart_max_payload();
 

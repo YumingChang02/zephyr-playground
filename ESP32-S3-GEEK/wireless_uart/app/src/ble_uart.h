@@ -20,6 +20,7 @@ struct ble_uart_status {
 	uint16_t mtu;
 	uint16_t conn_interval_ms;
 	uint16_t pkt_size;
+	uint8_t conn_tier;
 	uint8_t retry_pct;
 };
 

@@ -232,6 +232,7 @@ int main(void)
 			.buf_pct = buf_pct,
 			.drop_pct = drop_pct,
 			.retry_pct = retry_pct,
+			.conn_tier = ble.conn_tier,
 			.conn_interval_ms = ble.conn_interval_ms,
 			.pkt_size = ble.pkt_size,
 		};

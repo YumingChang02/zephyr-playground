@@ -277,12 +277,29 @@ void lcd_ui_update(const struct lcd_ui_state *state)
 		int meta_scale = (lcd_w >= 300) ? 2 : 1;
 		int meta_char_w = 6 * meta_scale;
 		int meta_y_off = (meta_scale == 1) ? 3 : 0;
-		int ci_x = (int)lcd_w - (int)strlen(ci_str) * meta_char_w - 8;
+		int box_w = (meta_scale == 2) ? 6 : 4;
+		int box_h = (meta_scale == 2) ? 12 : 7;
+		int box_gap = (meta_scale == 2) ? 3 : 2;
+		int boxes_w = 3 * box_w + 2 * box_gap;
+		int boxes_x = (int)lcd_w - boxes_w - 8;
+		int ci_x = boxes_x - (int)strlen(ci_str) * meta_char_w - ((meta_scale == 2) ? 6 : 4);
 		int pkt_x = (int)lcd_w - (int)strlen(pkt_str) * meta_char_w - 8;
 
 		strip_fill_rect(y0, 0, y_div, lcd_w, 1, line_c);
 		strip_draw_text(y0, 8, y_tx, tx_line, white, 2);
 		strip_draw_text(y0, ci_x, y_tx + meta_y_off, ci_str, amber, meta_scale);
+		for (int t = 0; t < 3; t++) {
+			int bx = boxes_x + t * (box_w + box_gap);
+			int by = y_tx + meta_y_off;
+			bool active = state->ble_connected && ((int)state->conn_tier == t);
+
+			strip_fill_rect(y0, bx, by, box_w, box_h,
+					active ? amber : line_c);
+			if (!active && box_w > 2 && box_h > 2) {
+				strip_fill_rect(y0, bx + 1, by + 1,
+						box_w - 2, box_h - 2, bg);
+			}
+		}
 		strip_draw_text(y0, 8, y_rx, rx_line, cyan, 2);
 		strip_draw_text(y0, pkt_x, y_rx + meta_y_off, pkt_str, muted, meta_scale);
 
