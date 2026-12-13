@@ -80,4 +80,9 @@ void ble_uart_get_adapt_thresholds(uint8_t *hi_pct, uint8_t *lo_pct);
  */
 void ble_uart_get_pkt_counts(uint32_t *tx_pkts, uint32_t *retx_pkts);
 
+/**
+ * @brief Periodically adapt BLE connection interval tier using EMA retry percentage.
+ */
+void ble_uart_adapt_step(uint8_t ema_retry_pct);
+
 #endif /* BLE_UART_H_ */

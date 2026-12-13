@@ -24,7 +24,7 @@ LOG_MODULE_REGISTER(ble_uart, LOG_LEVEL_INF);
 #define WUART_TX_WIN_DEFAULT 4U
 #define WUART_PKT_MAX 240U
 #define WUART_RETX_CI_MULT 4U
-#define WUART_RETX_MIN_MS 80U
+#define WUART_RETX_MIN_MS 120U
 #define WUART_RETX_MAX_MS 400U
 #define WUART_MAX_RETRIES 6U
 #define WUART_ADAPT_COOLDOWN_MS 10000
@@ -76,7 +76,7 @@ static uint32_t get_retx_timeout_ms(void)
 	return ms;
 }
 
-static void maybe_adapt_conn_interval(void)
+void ble_uart_adapt_step(uint8_t ema_retry_pct)
 {
 	if (!active_conn || active_role != APP_BLE_ROLE_CENTRAL) {
 		return;
@@ -90,21 +90,19 @@ static void maybe_adapt_conn_interval(void)
 
 	k_mutex_lock(&arq_lock, K_FOREVER);
 	uint32_t pkts = tx_pkt_total;
-	uint32_t retx = tx_retx_total;
+	uint8_t hi = adapt_retry_hi;
+	uint8_t lo = adapt_retry_lo;
 	k_mutex_unlock(&arq_lock);
 
-	if (pkts < 20U) {
+	if (pkts < 10U) {
 		return;
 	}
 
-	uint32_t retry_pct = (retx * 100U) / pkts;
 	uint8_t next_tier = conn_tier;
-	uint8_t hi = adapt_retry_hi;
-	uint8_t lo = adapt_retry_lo;
 
-	if (retry_pct >= hi && conn_tier < ARRAY_SIZE(conn_param_tiers) - 1U) {
+	if (ema_retry_pct >= hi && conn_tier < ARRAY_SIZE(conn_param_tiers) - 1U) {
 		next_tier = conn_tier + 1U;
-	} else if (retry_pct <= lo && conn_tier > 0U) {
+	} else if (ema_retry_pct <= lo && conn_tier > 0U) {
 		next_tier = conn_tier - 1U;
 	}
 
@@ -114,9 +112,9 @@ static void maybe_adapt_conn_interval(void)
 		last_adapt_ms = now;
 		if (err == 0) {
 			conn_tier = next_tier;
-			LOG_INF("BLE conn interval %s -> tier %u (retry=%u%%)",
+			LOG_INF("BLE conn interval %s -> tier %u (ema_retry=%u%%)",
 				next_tier > 0 ? "relaxed" : "tightened",
-				next_tier, retry_pct);
+				next_tier, ema_retry_pct);
 		}
 	}
 }
@@ -340,7 +338,6 @@ static void retx_work_handler(struct k_work *work)
 
 	if (has_pending && active_conn) {
 		k_work_reschedule(&retx_work, K_MSEC(get_retx_timeout_ms()));
-		maybe_adapt_conn_interval();
 	}
 }
 

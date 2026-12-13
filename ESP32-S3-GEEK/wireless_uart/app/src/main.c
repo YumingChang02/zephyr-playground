@@ -214,6 +214,8 @@ int main(void)
 		uint8_t drop_pct = (uint8_t)((ema_drop_q8 + 128) >> 8);
 		uint8_t retry_pct = (uint8_t)((ema_retry_q8 + 128) >> 8);
 
+		ble_uart_adapt_step(retry_pct);
+
 		uint8_t buf_pct = (ustats.rx_buf_pct > ustats.tx_buf_pct)
 					  ? ustats.rx_buf_pct
 					  : ustats.tx_buf_pct;
