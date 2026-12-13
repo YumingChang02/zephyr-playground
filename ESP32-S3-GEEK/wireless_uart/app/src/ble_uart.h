@@ -18,6 +18,7 @@ struct ble_uart_status {
 	char peer_addr[30];
 	char bonded_addr[30];
 	uint16_t mtu;
+	uint8_t retry_pct;
 };
 
 /**

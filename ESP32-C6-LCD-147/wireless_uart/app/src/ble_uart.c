@@ -40,6 +40,8 @@ static uint8_t tx_tail;
 static uint16_t tx_seq;
 static uint16_t rx_expected_seq;
 static bool rx_has_ack;
+static uint32_t tx_pkt_total;
+static uint32_t tx_retx_total;
 static struct k_work_delayable retx_work;
 
 static enum app_ble_role active_role;
@@ -202,6 +204,8 @@ static void arq_reset(void)
 	tx_seq = 0;
 	rx_expected_seq = 0;
 	rx_has_ack = false;
+	tx_pkt_total = 0;
+	tx_retx_total = 0;
 	k_mutex_unlock(&arq_lock);
 	k_work_cancel_delayable(&retx_work);
 }
@@ -238,6 +242,7 @@ static void retx_work_handler(struct k_work *work)
 		}
 
 		s->retries++;
+		tx_retx_total++;
 		copy_seq = s->seq;
 		copy_len = s->len;
 		memcpy(copy_buf, s->buf, copy_len);
@@ -822,6 +827,7 @@ int ble_uart_send(const uint8_t *data, size_t len)
 		memcpy(tx_win[tx_tail].buf, pkt, pkt_len);
 		tx_tail = (tx_tail + 1U) % WUART_TX_WIN;
 		tx_seq++;
+		tx_pkt_total++;
 	}
 	k_mutex_unlock(&arq_lock);
 
@@ -893,6 +899,16 @@ void ble_uart_get_status(struct ble_uart_status *out)
 		strncpy(out->peer_addr, "Disconnected", sizeof(out->peer_addr));
 		out->mtu = 23;
 	}
+
+	k_mutex_lock(&arq_lock, K_FOREVER);
+	if (tx_pkt_total > 0U) {
+		uint32_t pct = (tx_retx_total * 100U) / tx_pkt_total;
+
+		out->retry_pct = (pct > 100U) ? 100U : (uint8_t)pct;
+	} else {
+		out->retry_pct = 0U;
+	}
+	k_mutex_unlock(&arq_lock);
 }
 
 size_t ble_uart_max_payload(void)

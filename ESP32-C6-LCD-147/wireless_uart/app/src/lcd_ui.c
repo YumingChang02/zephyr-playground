@@ -224,9 +224,11 @@ void lcd_ui_update(const struct lcd_ui_state *state)
 	format_bps(tx_line, sizeof(tx_line), "TX", state->tx_bps);
 	format_bps(rx_line, sizeof(rx_line), "RX", state->rx_bps);
 	if (buf_alert) {
-		snprintf(buf_line, sizeof(buf_line), "BUF ALERT! %u%% (D:%u)", pct, state->drops);
+		snprintf(buf_line, sizeof(buf_line), "BUF! %u%% D:%u R:%u%%",
+			 pct, state->drops, state->retry_pct);
 	} else {
-		snprintf(buf_line, sizeof(buf_line), "BUF: %u%% (D:%u)", pct, state->drops);
+		snprintf(buf_line, sizeof(buf_line), "BUF: %u%% D:%u R:%u%%",
+			 pct, state->drops, state->retry_pct);
 	}
 
 	int role_x = (int)lcd_w - (int)strlen(role_str) * 12 - 8;

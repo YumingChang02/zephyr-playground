@@ -171,6 +171,7 @@ int main(void)
 			.tx_total = ustats.tx_bytes,
 			.rx_total = ustats.rx_bytes,
 			.buf_pct = buf_pct,
+			.retry_pct = ble.retry_pct,
 			.drops = ustats.rx_drops + ustats.tx_drops,
 		};
 

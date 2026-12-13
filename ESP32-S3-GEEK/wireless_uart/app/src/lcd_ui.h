@@ -18,6 +18,7 @@ struct lcd_ui_state {
 	uint32_t tx_total;
 	uint32_t rx_total;
 	uint8_t buf_pct;
+	uint8_t retry_pct;
 	uint32_t drops;
 };
 
