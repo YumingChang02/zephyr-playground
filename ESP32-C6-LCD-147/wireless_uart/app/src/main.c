@@ -99,11 +99,27 @@ static int init_trigger_button(void)
 	return 0;
 }
 
+static int32_t step_ema_q8(int32_t ema_q8, int32_t inst_q8, int32_t win_s)
+{
+	int32_t diff = inst_q8 - ema_q8;
+	int32_t step = diff / win_s;
+
+	if (step == 0 && diff != 0) {
+		step = (diff > 0) ? 1 : -1;
+	}
+	return ema_q8 + step;
+}
+
 int main(void)
 {
 	struct app_config_data cfg;
 	uint32_t prev_tx = 0;
 	uint32_t prev_rx = 0;
+	uint32_t prev_drops = 0;
+	uint32_t prev_tx_pkts = 0;
+	uint32_t prev_retx_pkts = 0;
+	int32_t ema_drop_q8 = 0;
+	int32_t ema_retry_q8 = 0;
 	uint32_t tick = 0;
 	int err;
 
@@ -132,6 +148,8 @@ int main(void)
 		LOG_ERR("ble_uart_init failed: %d", err);
 		return err;
 	}
+	ble_uart_set_tx_win(cfg.tx_win);
+	ble_uart_set_adapt_thresholds(cfg.retry_hi, cfg.retry_lo);
 
 	softap_portal_init();
 	init_trigger_button();
@@ -151,9 +169,50 @@ int main(void)
 
 		uint32_t tx_bps = (ustats.tx_bytes - prev_tx) * 8U;
 		uint32_t rx_bps = (ustats.rx_bytes - prev_rx) * 8U;
+		uint32_t d_bytes = (ustats.tx_bytes - prev_tx) + (ustats.rx_bytes - prev_rx);
 
 		prev_tx = ustats.tx_bytes;
 		prev_rx = ustats.rx_bytes;
+
+		uint32_t total_drops = ustats.rx_drops + ustats.tx_drops;
+		uint32_t d_drops = total_drops - prev_drops;
+
+		prev_drops = total_drops;
+
+		uint32_t tx_pkts = 0;
+		uint32_t retx_pkts = 0;
+
+		ble_uart_get_pkt_counts(&tx_pkts, &retx_pkts);
+		if (tx_pkts < prev_tx_pkts) {
+			prev_tx_pkts = 0;
+			prev_retx_pkts = 0;
+		}
+		uint32_t d_pkts = tx_pkts - prev_tx_pkts;
+		uint32_t d_retx = retx_pkts - prev_retx_pkts;
+
+		prev_tx_pkts = tx_pkts;
+		prev_retx_pkts = retx_pkts;
+
+		int32_t win_s = (cfg.ema_sec >= 5U) ? (int32_t)cfg.ema_sec : 60;
+		int32_t inst_drop_q8 = 0;
+		int32_t inst_retry_q8 = 0;
+
+		if (d_bytes + d_drops > 0U) {
+			uint32_t pct = (d_drops * 100U) / (d_bytes + d_drops);
+
+			inst_drop_q8 = (int32_t)((pct > 100U ? 100U : pct) << 8);
+		}
+		if (d_pkts > 0U) {
+			uint32_t pct = (d_retx * 100U) / d_pkts;
+
+			inst_retry_q8 = (int32_t)((pct > 100U ? 100U : pct) << 8);
+		}
+
+		ema_drop_q8 = step_ema_q8(ema_drop_q8, inst_drop_q8, win_s);
+		ema_retry_q8 = step_ema_q8(ema_retry_q8, inst_retry_q8, win_s);
+
+		uint8_t drop_pct = (uint8_t)((ema_drop_q8 + 128) >> 8);
+		uint8_t retry_pct = (uint8_t)((ema_retry_q8 + 128) >> 8);
 
 		uint8_t buf_pct = (ustats.rx_buf_pct > ustats.tx_buf_pct)
 					  ? ustats.rx_buf_pct
@@ -171,8 +230,10 @@ int main(void)
 			.tx_total = ustats.tx_bytes,
 			.rx_total = ustats.rx_bytes,
 			.buf_pct = buf_pct,
-			.retry_pct = ble.retry_pct,
-			.drops = ustats.rx_drops + ustats.tx_drops,
+			.drop_pct = drop_pct,
+			.retry_pct = retry_pct,
+			.conn_interval_ms = ble.conn_interval_ms,
+			.pkt_size = ble.pkt_size,
 		};
 
 		lcd_ui_update(&ui_state);

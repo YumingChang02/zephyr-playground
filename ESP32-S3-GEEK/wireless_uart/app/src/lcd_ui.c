@@ -214,36 +214,47 @@ void lcd_ui_update(const struct lcd_ui_state *state)
 	char baud_line[32];
 	char tx_line[32];
 	char rx_line[32];
-	char buf_line[32];
+	char ci_str[12];
+	char pkt_str[12];
+	char buf_line[20];
+	char err_line[24];
 
 	uint8_t pct = (state->buf_pct > 100U) ? 100U : state->buf_pct;
+	uint8_t dpct = (state->drop_pct > 100U) ? 100U : state->drop_pct;
+	uint8_t rpct = (state->retry_pct > 100U) ? 100U : state->retry_pct;
 	bool buf_alert = (pct > 85U);
 	uint16_t bar_col = buf_alert ? red : ((pct >= 60U) ? amber : green);
 
 	snprintf(baud_line, sizeof(baud_line), "UART0: %u 8N1", state->uart_baudrate);
 	format_bps(tx_line, sizeof(tx_line), "TX", state->tx_bps);
 	format_bps(rx_line, sizeof(rx_line), "RX", state->rx_bps);
-	if (buf_alert) {
-		snprintf(buf_line, sizeof(buf_line), "BUF! %u%% D:%u R:%u%%",
-			 pct, state->drops, state->retry_pct);
+	if (state->conn_interval_ms > 0U) {
+		snprintf(ci_str, sizeof(ci_str), "%ums", state->conn_interval_ms);
 	} else {
-		snprintf(buf_line, sizeof(buf_line), "BUF: %u%% D:%u R:%u%%",
-			 pct, state->drops, state->retry_pct);
+		snprintf(ci_str, sizeof(ci_str), "--ms");
 	}
+	snprintf(pkt_str, sizeof(pkt_str), "%uB", state->pkt_size);
+	snprintf(buf_line, sizeof(buf_line), buf_alert ? "BUF!%u%%" : "BUF:%u%%", pct);
+	snprintf(err_line, sizeof(err_line), "D:%u%% R:%u%%", dpct, rpct);
 
 	int role_x = (int)lcd_w - (int)strlen(role_str) * 12 - 8;
 	int y_mode = (lcd_h >= 160) ? 28 : 24;
 	int y_baud = (lcd_h >= 160) ? 48 : 36;
-	int y_div = (lcd_h >= 160) ? 68 : 48;
-	int y_tx = (lcd_h >= 160) ? 74 : 54;
-	int y_rx = (lcd_h >= 160) ? 98 : 74;
-	int y_div2 = (lcd_h >= 160) ? 120 : 94;
-	int y_buf_txt = (lcd_h >= 160) ? 126 : 99;
-	int y_bar = (lcd_h >= 160) ? 146 : 112;
-	int bar_h = (lcd_h >= 160) ? 18 : 16;
+	int y_div = (lcd_h >= 160) ? 66 : 48;
+	int y_tx = (lcd_h >= 160) ? 72 : 53;
+	int y_rx = (lcd_h >= 160) ? 94 : 73;
+	int y_div2 = (lcd_h >= 160) ? 114 : 92;
+	int y_buf_txt = (lcd_h >= 160) ? 118 : 95;
+	int y_bar = (lcd_h >= 160) ? 135 : 105;
+	int y_bar2 = (lcd_h >= 160) ? 152 : 120;
+	int bar_h = (lcd_h >= 160) ? 14 : 11;
 	int bar_x = 8;
 	int bar_w = (int)lcd_w - 16;
 	int fill_w = (bar_w - 2) * (int)pct / 100;
+	int bar_mid = bar_x + bar_w / 2;
+	int half_w = (bar_w / 2) - 1;
+	int drop_w = half_w * (int)dpct / 100;
+	int retx_w = half_w * (int)rpct / 100;
 
 	k_mutex_lock(&lcd_mutex, K_FOREVER);
 
@@ -263,18 +274,43 @@ void lcd_ui_update(const struct lcd_ui_state *state)
 		strip_draw_text(y0, 8, y_mode, mode_str, mode_col, (lcd_w >= 300) ? 2 : 1);
 		strip_draw_text(y0, 8, y_baud, baud_line, muted, (lcd_w >= 300) ? 2 : 1);
 
+		int meta_scale = (lcd_w >= 300) ? 2 : 1;
+		int meta_char_w = 6 * meta_scale;
+		int meta_y_off = (meta_scale == 1) ? 3 : 0;
+		int ci_x = (int)lcd_w - (int)strlen(ci_str) * meta_char_w - 8;
+		int pkt_x = (int)lcd_w - (int)strlen(pkt_str) * meta_char_w - 8;
+
 		strip_fill_rect(y0, 0, y_div, lcd_w, 1, line_c);
 		strip_draw_text(y0, 8, y_tx, tx_line, white, 2);
+		strip_draw_text(y0, ci_x, y_tx + meta_y_off, ci_str, amber, meta_scale);
 		strip_draw_text(y0, 8, y_rx, rx_line, cyan, 2);
+		strip_draw_text(y0, pkt_x, y_rx + meta_y_off, pkt_str, muted, meta_scale);
+
+		int err_x = (int)lcd_w - (int)strlen(err_line) * meta_char_w - 8;
 
 		strip_fill_rect(y0, 0, y_div2, lcd_w, 1, line_c);
 		strip_draw_text(y0, 8, y_buf_txt, buf_line,
-				buf_alert ? red : muted, (lcd_w >= 300) ? 2 : 1);
+				buf_alert ? red : muted, meta_scale);
+		strip_draw_text(y0, err_x, y_buf_txt, err_line,
+				(dpct > 0U) ? red : ((rpct > 0U) ? amber : muted), meta_scale);
+
+		/* Bar 1: Buffer usage (0..100%) */
 		strip_fill_rect(y0, bar_x, y_bar, bar_w, bar_h, line_c);
 		strip_fill_rect(y0, bar_x + 1, y_bar + 1, bar_w - 2, bar_h - 2, bar_bg);
 		if (fill_w > 0) {
 			strip_fill_rect(y0, bar_x + 1, y_bar + 1, fill_w, bar_h - 2, bar_col);
 		}
+
+		/* Bar 2: Center-zero split bar (Left = Drop % in red, Right = Retry % in amber) */
+		strip_fill_rect(y0, bar_x, y_bar2, bar_w, bar_h, line_c);
+		strip_fill_rect(y0, bar_x + 1, y_bar2 + 1, bar_w - 2, bar_h - 2, bar_bg);
+		if (drop_w > 0) {
+			strip_fill_rect(y0, bar_mid - drop_w, y_bar2 + 1, drop_w, bar_h - 2, red);
+		}
+		if (retx_w > 0) {
+			strip_fill_rect(y0, bar_mid + 1, y_bar2 + 1, retx_w, bar_h - 2, amber);
+		}
+		strip_fill_rect(y0, bar_mid, y_bar2 + 1, 1, bar_h - 2, white);
 
 		struct display_buffer_descriptor desc = {
 			.buf_size = (uint32_t)(lcd_w * strip_h * sizeof(uint16_t)),

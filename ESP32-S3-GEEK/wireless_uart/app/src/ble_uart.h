@@ -18,6 +18,8 @@ struct ble_uart_status {
 	char peer_addr[30];
 	char bonded_addr[30];
 	uint16_t mtu;
+	uint16_t conn_interval_ms;
+	uint16_t pkt_size;
 	uint8_t retry_pct;
 };
 
@@ -51,5 +53,30 @@ void ble_uart_get_status(struct ble_uart_status *out);
  * @brief Return the maximum safe ATT payload size (MTU - 3) for the active link.
  */
 size_t ble_uart_max_payload(void);
+
+/**
+ * @brief Set the active ARQ in-flight TX window size (1..8 packets).
+ */
+int ble_uart_set_tx_win(uint8_t win);
+
+/**
+ * @brief Get the current ARQ in-flight TX window size.
+ */
+uint8_t ble_uart_get_tx_win(void);
+
+/**
+ * @brief Set retry percentage thresholds for BLE connection-interval adaptation.
+ */
+int ble_uart_set_adapt_thresholds(uint8_t hi_pct, uint8_t lo_pct);
+
+/**
+ * @brief Get current retry percentage thresholds for BLE connection-interval adaptation.
+ */
+void ble_uart_get_adapt_thresholds(uint8_t *hi_pct, uint8_t *lo_pct);
+
+/**
+ * @brief Get cumulative BLE DATA packet and retransmission counts for the current link.
+ */
+void ble_uart_get_pkt_counts(uint32_t *tx_pkts, uint32_t *retx_pkts);
 
 #endif /* BLE_UART_H_ */

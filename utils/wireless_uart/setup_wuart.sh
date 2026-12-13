@@ -121,23 +121,30 @@ while true; do
     BAUD="$(get_kv "$STATUS_OUT" "baud")"
     NAME="$(get_kv "$STATUS_OUT" "name")"
     BLE="$(get_kv "$STATUS_OUT" "ble")"
+    TXWIN="$(get_kv "$STATUS_OUT" "tx_win")"
     RETRY="$(get_kv "$STATUS_OUT" "retry_pct")"
+    RHI="$(get_kv "$STATUS_OUT" "retry_hi")"
+    RLO="$(get_kv "$STATUS_OUT" "retry_lo")"
+    EMASEC="$(get_kv "$STATUS_OUT" "ema_sec")"
     SOFTAP="$(get_kv "$STATUS_OUT" "softap")"
     TLOG="$(get_kv "$STATUS_OUT" "tlog")"
 
-    SUMMARY="Port: $PORT | Role: ${ROLE:-?} | Baud: ${BAUD:-?} | BLE: ${BLE:-?} | Retry: ${RETRY:-0}%"
+    SUMMARY="Port: $PORT | Role: ${ROLE:-?} | Baud: ${BAUD:-?} | Win: ${TXWIN:-4} | EMA: ${EMASEC:-60}s | BLE: ${BLE:-?}"
 
     CHOICE=$(dialog --stdout --title "Wireless UART USB-ACM Setup" \
-        --menu "$SUMMARY" 18 68 9 \
+        --menu "$SUMMARY" 21 76 12 \
         "1" "Show Full Status" \
         "2" "Set UART0 Baud Rate (now: ${BAUD:-?})" \
-        "3" "Set BLE Role (now: ${ROLE:-?})" \
-        "4" "Set BLE Device Name (now: ${NAME:-?})" \
-        "5" "Open BLE Pairing Window (60s)" \
-        "6" "Clear BLE Bonds" \
-        "7" "Toggle Packet Logs (now: ${TLOG:-?})" \
-        "8" "Toggle SoftAP Portal (now: ${SOFTAP:-?})" \
-        "9" "Reboot Device") || break
+        "3" "Set BLE In-Flight Window (now: ${TXWIN:-4} pkts)" \
+        "4" "Set Retry Tier Thresholds (now: ${RLO:-2}%..${RHI:-15}%)" \
+        "5" "Set EMA Time Window (now: ${EMASEC:-60}s)" \
+        "6" "Set BLE Role (now: ${ROLE:-?})" \
+        "7" "Set BLE Device Name (now: ${NAME:-?})" \
+        "8" "Open BLE Pairing Window (60s)" \
+        "9" "Clear BLE Bonds" \
+        "10" "Toggle Packet Logs (now: ${TLOG:-?})" \
+        "11" "Toggle SoftAP Portal (now: ${SOFTAP:-?})" \
+        "12" "Reboot Device") || break
 
     case "$CHOICE" in
         1)
@@ -164,6 +171,34 @@ while true; do
             dialog --title "Baud Rate" --msgbox "$OUT" 7 50
             ;;
         3)
+            WIN_CHOICE=$(dialog --stdout --title "Set BLE In-Flight Window" \
+                --menu "Current window: ${TXWIN:-4} packets (~234 B/pkt at 247 MTU)" 15 58 8 \
+                "1" "1 packet  (stop-and-wait, lowest latency)" \
+                "2" "2 packets" \
+                "3" "3 packets" \
+                "4" "4 packets (default)" \
+                "5" "5 packets" \
+                "6" "6 packets" \
+                "7" "7 packets" \
+                "8" "8 packets (max throughput)") || continue
+            OUT="$(wuart_exec "$PORT" "wuart txwin $WIN_CHOICE" 1.5)"
+            dialog --title "In-Flight Window" --msgbox "$OUT" 7 45
+            ;;
+        4)
+            NEW_RHI=$(dialog --stdout --title "Relax Threshold (retry_hi %)" \
+                --inputbox "Relax BLE interval when retry % >= (1..100):" 8 54 "${RHI:-15}") || continue
+            NEW_RLO=$(dialog --stdout --title "Tighten Threshold (retry_lo %)" \
+                --inputbox "Tighten BLE interval when retry % <= (0..$((NEW_RHI - 1))):" 8 54 "${RLO:-2}") || continue
+            OUT="$(wuart_exec "$PORT" "wuart adapt $NEW_RHI $NEW_RLO" 1.5)"
+            dialog --title "Retry Tier Thresholds" --msgbox "$OUT" 7 50
+            ;;
+        5)
+            NEW_EMA=$(dialog --stdout --title "Set EMA Time Window" \
+                --inputbox "EMA averaging window in seconds (5..3600):" 8 52 "${EMASEC:-60}") || continue
+            OUT="$(wuart_exec "$PORT" "wuart window $NEW_EMA" 1.5)"
+            dialog --title "EMA Time Window" --msgbox "$OUT" 7 48
+            ;;
+        6)
             NEW_ROLE=$(dialog --stdout --title "Set BLE Role" \
                 --menu "Current role: ${ROLE:-?}" 10 48 2 \
                 "peripheral" "Peripheral (Advertise NUS)" \
@@ -174,7 +209,7 @@ while true; do
                 sleep 1
             fi
             ;;
-        4)
+        7)
             NEW_NAME=$(dialog --stdout --title "Set BLE Device Name" \
                 --inputbox "Device name (max 31 chars):" 8 48 "${NAME:-}") || continue
             OUT="$(wuart_exec "$PORT" "wuart name $NEW_NAME" 1.5)"
@@ -183,29 +218,29 @@ while true; do
                 sleep 1
             fi
             ;;
-        5)
+        8)
             OUT="$(wuart_exec "$PORT" "wuart pair" 1.5)"
             dialog --title "BLE Pairing" --msgbox "$OUT" 7 45
             ;;
-        6)
+        9)
             if dialog --stdout --title "Clear BLE Bonds" --yesno "Clear all stored BLE bonds?" 7 45; then
                 OUT="$(wuart_exec "$PORT" "wuart unpair" 1.5)"
                 dialog --title "Clear BLE Bonds" --msgbox "$OUT" 7 45
             fi
             ;;
-        7)
+        10)
             NEXT_TLOG="on"
             [[ "$TLOG" == "ON" ]] && NEXT_TLOG="off"
             OUT="$(wuart_exec "$PORT" "wuart tlog $NEXT_TLOG" 1.5)"
             dialog --title "Packet Logs" --msgbox "$OUT" 7 45
             ;;
-        8)
+        11)
             NEXT_AP="on"
             [[ "$SOFTAP" == "ON" ]] && NEXT_AP="off"
             OUT="$(wuart_exec "$PORT" "wuart softap $NEXT_AP" 2.0)"
             dialog --title "SoftAP Portal" --msgbox "$OUT" 7 45
             ;;
-        9)
+        12)
             if dialog --stdout --title "Reboot" --yesno "Reboot device on $PORT?" 7 45; then
                 wuart_exec "$PORT" "wuart reboot" 0.5 >/dev/null || true
                 sleep 1

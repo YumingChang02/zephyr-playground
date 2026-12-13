@@ -14,6 +14,10 @@ struct app_config_data {
 	uint32_t uart_baudrate;
 	char device_name[32];
 	bool traffic_log;
+	uint8_t tx_win;
+	uint8_t retry_hi;
+	uint8_t retry_lo;
+	uint16_t ema_sec;
 };
 
 /**

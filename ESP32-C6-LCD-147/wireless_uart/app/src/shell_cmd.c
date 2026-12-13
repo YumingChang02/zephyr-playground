@@ -17,9 +17,12 @@ static int cmd_wuart_status(const struct shell *sh, size_t argc, char **argv)
 	struct app_config_data cfg;
 	struct ble_uart_status ble;
 	struct uart_bridge_stats ustats;
+	uint8_t rhi = 15U;
+	uint8_t rlo = 2U;
 
 	app_config_get(&cfg);
 	ble_uart_get_status(&ble);
+	ble_uart_get_adapt_thresholds(&rhi, &rlo);
 	uart_bridge_get_stats(&ustats);
 
 	shell_print(sh, "role=%s", cfg.role == APP_BLE_ROLE_CENTRAL ? "Central" : "Peripheral");
@@ -28,7 +31,11 @@ static int cmd_wuart_status(const struct shell *sh, size_t argc, char **argv)
 	shell_print(sh, "ble=%s",
 		    ble.ready ? "Ready" : (ble.connected ? "Connected" : "Idle"));
 	shell_print(sh, "mtu=%u", ble.mtu);
+	shell_print(sh, "tx_win=%u", ble_uart_get_tx_win());
 	shell_print(sh, "retry_pct=%u", ble.retry_pct);
+	shell_print(sh, "retry_hi=%u", rhi);
+	shell_print(sh, "retry_lo=%u", rlo);
+	shell_print(sh, "ema_sec=%u", cfg.ema_sec);
 	shell_print(sh, "peer=%s", ble.peer_addr);
 	shell_print(sh, "bonded=%s", ble.bonded_addr);
 	shell_print(sh, "pairing=%s", ble.pairing_open ? "OPEN" : "Closed");
@@ -186,6 +193,95 @@ static int cmd_wuart_softap(const struct shell *sh, size_t argc, char **argv)
 	return 0;
 }
 
+static int cmd_wuart_txwin(const struct shell *sh, size_t argc, char **argv)
+{
+	ARG_UNUSED(argc);
+	unsigned long win = strtoul(argv[1], NULL, 10);
+
+	if (win < 1UL || win > 8UL) {
+		shell_error(sh, "Invalid tx_win %s (range: 1..8)", argv[1]);
+		return -EINVAL;
+	}
+
+	int err = ble_uart_set_tx_win((uint8_t)win);
+
+	if (err) {
+		shell_error(sh, "ble_uart_set_tx_win failed: %d", err);
+		return err;
+	}
+
+	struct app_config_data cfg;
+
+	app_config_get(&cfg);
+	cfg.tx_win = (uint8_t)win;
+	err = app_config_save(&cfg);
+	if (err) {
+		shell_error(sh, "app_config_save failed: %d", err);
+		return err;
+	}
+
+	shell_print(sh, "OK tx_win=%lu", win);
+	return 0;
+}
+
+static int cmd_wuart_adapt(const struct shell *sh, size_t argc, char **argv)
+{
+	ARG_UNUSED(argc);
+	unsigned long hi = strtoul(argv[1], NULL, 10);
+	unsigned long lo = strtoul(argv[2], NULL, 10);
+
+	if (hi < 1UL || hi > 100UL || lo >= hi) {
+		shell_error(sh, "Invalid thresholds (require 0 <= lo < hi <= 100)");
+		return -EINVAL;
+	}
+
+	int err = ble_uart_set_adapt_thresholds((uint8_t)hi, (uint8_t)lo);
+
+	if (err) {
+		shell_error(sh, "ble_uart_set_adapt_thresholds failed: %d", err);
+		return err;
+	}
+
+	struct app_config_data cfg;
+
+	app_config_get(&cfg);
+	cfg.retry_hi = (uint8_t)hi;
+	cfg.retry_lo = (uint8_t)lo;
+	err = app_config_save(&cfg);
+	if (err) {
+		shell_error(sh, "app_config_save failed: %d", err);
+		return err;
+	}
+
+	shell_print(sh, "OK retry_hi=%lu retry_lo=%lu", hi, lo);
+	return 0;
+}
+
+static int cmd_wuart_window(const struct shell *sh, size_t argc, char **argv)
+{
+	ARG_UNUSED(argc);
+	unsigned long sec = strtoul(argv[1], NULL, 10);
+
+	if (sec < 5UL || sec > 3600UL) {
+		shell_error(sh, "Invalid EMA window %s (range: 5..3600 sec)", argv[1]);
+		return -EINVAL;
+	}
+
+	struct app_config_data cfg;
+
+	app_config_get(&cfg);
+	cfg.ema_sec = (uint16_t)sec;
+	int err = app_config_save(&cfg);
+
+	if (err) {
+		shell_error(sh, "app_config_save failed: %d", err);
+		return err;
+	}
+
+	shell_print(sh, "OK ema_sec=%lu", sec);
+	return 0;
+}
+
 static int cmd_wuart_reboot(const struct shell *sh, size_t argc, char **argv)
 {
 	ARG_UNUSED(argc);
@@ -205,6 +301,9 @@ SHELL_STATIC_SUBCMD_SET_CREATE(sub_wuart,
 	SHELL_CMD_ARG(unpair, NULL, "Clear stored BLE bonds", cmd_wuart_unpair, 1, 0),
 	SHELL_CMD_ARG(tlog, NULL, "Set verbose packet logging <on|off>", cmd_wuart_tlog, 2, 0),
 	SHELL_CMD_ARG(softap, NULL, "Control SoftAP web portal <on|off>", cmd_wuart_softap, 2, 0),
+	SHELL_CMD_ARG(txwin, NULL, "Set & save BLE ARQ in-flight window (1..8)", cmd_wuart_txwin, 2, 0),
+	SHELL_CMD_ARG(adapt, NULL, "Set & save tier retry thresholds <hi%> <lo%>", cmd_wuart_adapt, 3, 0),
+	SHELL_CMD_ARG(window, NULL, "Set & save EMA time window (5..3600 sec)", cmd_wuart_window, 2, 0),
 	SHELL_CMD_ARG(reboot, NULL, "Reboot device", cmd_wuart_reboot, 1, 0),
 	SHELL_SUBCMD_SET_END
 );
