@@ -11,4 +11,5 @@ target_sources(app PRIVATE
 	src/ble_uart.c
 	src/softap_portal.c
 	src/lcd_ui.c
+	src/shell_cmd.c
 )
