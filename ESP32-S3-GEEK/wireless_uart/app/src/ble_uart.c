@@ -10,8 +10,37 @@
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
 #include <zephyr/settings/settings.h>
+#include <zephyr/sys/byteorder.h>
+#include <zephyr/sys/crc.h>
 
 LOG_MODULE_REGISTER(ble_uart, LOG_LEVEL_INF);
+
+/* Application-level ARQ framing (checksum + sequence + ACK/resend) */
+#define WUART_PKT_MAGIC 0xA5U
+#define WUART_PKT_DATA 0x01U
+#define WUART_PKT_ACK 0x02U
+#define WUART_HDR_SIZE 6U
+#define WUART_TX_WIN 4U
+#define WUART_PKT_MAX 240U
+#define WUART_RETX_TIMEOUT_MS 120
+#define WUART_MAX_RETRIES 6U
+
+struct wuart_tx_slot {
+	bool active;
+	uint16_t seq;
+	uint16_t len;
+	uint8_t retries;
+	uint8_t buf[WUART_PKT_MAX];
+};
+
+static K_MUTEX_DEFINE(arq_lock);
+static struct wuart_tx_slot tx_win[WUART_TX_WIN];
+static uint8_t tx_head;
+static uint8_t tx_tail;
+static uint16_t tx_seq;
+static uint16_t rx_expected_seq;
+static bool rx_has_ack;
+static struct k_work_delayable retx_work;
 
 static enum app_ble_role active_role;
 static ble_uart_rx_cb_t app_rx_cb;
@@ -101,6 +130,207 @@ static void central_subscribe_cb(struct bt_conn *conn, uint8_t err,
 	}
 }
 
+static int ble_raw_send(const uint8_t *data, size_t len)
+{
+	if (!active_conn || !data || len == 0) {
+		return -ENOTCONN;
+	}
+
+	if (active_role == APP_BLE_ROLE_PERIPHERAL) {
+		if (!nus_notif_enabled) {
+			return -EACCES;
+		}
+		return bt_nus_send(active_conn, data, (uint16_t)len);
+	}
+
+	if (!central_ready || nus_rx_handle == 0) {
+		return -ENOTCONN;
+	}
+
+	return bt_gatt_write_without_response(active_conn, nus_rx_handle,
+					      data, (uint16_t)len, false);
+}
+
+static uint16_t wuart_crc16(uint8_t type, uint16_t seq, const uint8_t *payload, size_t len)
+{
+	uint8_t hdr_tail[3];
+
+	hdr_tail[0] = type;
+	sys_put_le16(seq, &hdr_tail[1]);
+
+	uint16_t crc = crc16_ccitt(0xFFFFU, hdr_tail, sizeof(hdr_tail));
+
+	if (payload && len > 0) {
+		crc = crc16_ccitt(crc, payload, len);
+	}
+	return crc;
+}
+
+static size_t wuart_build_pkt(uint8_t *out, uint8_t type, uint16_t seq,
+			      const uint8_t *payload, size_t len)
+{
+	uint16_t crc = wuart_crc16(type, seq, payload, len);
+
+	out[0] = WUART_PKT_MAGIC;
+	out[1] = type;
+	sys_put_le16(seq, &out[2]);
+	sys_put_le16(crc, &out[4]);
+	if (payload && len > 0) {
+		memcpy(&out[WUART_HDR_SIZE], payload, len);
+	}
+	return WUART_HDR_SIZE + len;
+}
+
+static void send_ack_pkt(uint16_t seq)
+{
+	uint8_t ack[WUART_HDR_SIZE];
+
+	wuart_build_pkt(ack, WUART_PKT_ACK, seq, NULL, 0);
+	int err = ble_raw_send(ack, sizeof(ack));
+
+	if (err && err != -ENOMEM && err != -EAGAIN && err != -ENOTCONN && err != -EACCES) {
+		LOG_WRN("ACK(seq=%u) send failed: %d", seq, err);
+	}
+}
+
+static void arq_reset(void)
+{
+	k_mutex_lock(&arq_lock, K_FOREVER);
+	memset(tx_win, 0, sizeof(tx_win));
+	tx_head = 0;
+	tx_tail = 0;
+	tx_seq = 0;
+	rx_expected_seq = 0;
+	rx_has_ack = false;
+	k_mutex_unlock(&arq_lock);
+	k_work_cancel_delayable(&retx_work);
+}
+
+static void retx_work_handler(struct k_work *work)
+{
+	ARG_UNUSED(work);
+
+	uint8_t copy_buf[WUART_PKT_MAX];
+	uint16_t copy_len = 0;
+	uint16_t copy_seq = 0;
+	bool has_pending = false;
+	bool give_up = false;
+
+	if (!active_conn) {
+		return;
+	}
+
+	for (uint8_t idx = 0; idx < WUART_TX_WIN; idx++) {
+		k_mutex_lock(&arq_lock, K_FOREVER);
+		uint8_t slot_idx = (tx_head + idx) % WUART_TX_WIN;
+		struct wuart_tx_slot *s = &tx_win[slot_idx];
+
+		if (!s->active) {
+			k_mutex_unlock(&arq_lock);
+			continue;
+		}
+
+		if (s->retries >= WUART_MAX_RETRIES) {
+			LOG_ERR("ARQ max retries reached (seq=%u), dropping window", s->seq);
+			give_up = true;
+			k_mutex_unlock(&arq_lock);
+			break;
+		}
+
+		s->retries++;
+		copy_seq = s->seq;
+		copy_len = s->len;
+		memcpy(copy_buf, s->buf, copy_len);
+		has_pending = true;
+		k_mutex_unlock(&arq_lock);
+
+		int err = ble_raw_send(copy_buf, copy_len);
+
+		if (err == -ENOMEM || err == -EAGAIN) {
+			break;
+		}
+		LOG_WRN("ARQ resend seq=%u (%u B, err=%d)", copy_seq, copy_len, err);
+	}
+
+	if (give_up) {
+		arq_reset();
+		return;
+	}
+
+	if (has_pending && active_conn) {
+		k_work_reschedule(&retx_work, K_MSEC(WUART_RETX_TIMEOUT_MS));
+	}
+}
+
+static void handle_ble_rx_frame(const uint8_t *raw, size_t raw_len)
+{
+	if (!raw || raw_len < WUART_HDR_SIZE || raw[0] != WUART_PKT_MAGIC) {
+		LOG_WRN("Dropped invalid BLE frame (len=%zu)", raw_len);
+		return;
+	}
+
+	uint8_t type = raw[1];
+	uint16_t seq = sys_get_le16(&raw[2]);
+	uint16_t rx_crc = sys_get_le16(&raw[4]);
+	const uint8_t *payload = raw + WUART_HDR_SIZE;
+	size_t payload_len = raw_len - WUART_HDR_SIZE;
+	uint16_t calc_crc = wuart_crc16(type, seq, payload, payload_len);
+
+	if (rx_crc != calc_crc) {
+		LOG_WRN("BLE CRC mismatch (seq=%u, rx=0x%04x, calc=0x%04x)",
+			seq, rx_crc, calc_crc);
+		return;
+	}
+
+	if (type == WUART_PKT_ACK) {
+		bool more_pending = false;
+
+		k_mutex_lock(&arq_lock, K_FOREVER);
+		while (tx_win[tx_head].active &&
+		       (int16_t)(seq - tx_win[tx_head].seq) >= 0) {
+			tx_win[tx_head].active = false;
+			tx_head = (tx_head + 1U) % WUART_TX_WIN;
+		}
+		more_pending = tx_win[tx_head].active;
+		k_mutex_unlock(&arq_lock);
+
+		if (more_pending) {
+			k_work_reschedule(&retx_work, K_MSEC(WUART_RETX_TIMEOUT_MS));
+		} else {
+			k_work_cancel_delayable(&retx_work);
+		}
+		return;
+	}
+
+	if (type != WUART_PKT_DATA) {
+		return;
+	}
+
+	bool deliver = false;
+	bool send_ack = false;
+	uint16_t ack_seq = 0;
+
+	k_mutex_lock(&arq_lock, K_FOREVER);
+	if (seq == rx_expected_seq) {
+		deliver = true;
+		rx_expected_seq++;
+		rx_has_ack = true;
+		ack_seq = seq;
+		send_ack = true;
+	} else if (rx_has_ack) {
+		ack_seq = (uint16_t)(rx_expected_seq - 1U);
+		send_ack = true;
+	}
+	k_mutex_unlock(&arq_lock);
+
+	if (deliver && app_rx_cb && payload_len > 0) {
+		app_rx_cb(payload, payload_len);
+	}
+	if (send_ack) {
+		send_ack_pkt(ack_seq);
+	}
+}
+
 static uint8_t central_notify_cb(struct bt_conn *conn,
 				 struct bt_gatt_subscribe_params *params,
 				 const void *data, uint16_t length)
@@ -118,8 +348,8 @@ static uint8_t central_notify_cb(struct bt_conn *conn,
 	if (app_config_traffic_log_enabled()) {
 		LOG_INF("BLE RX (Central): %u B", length);
 	}
-	if (app_rx_cb && length > 0) {
-		app_rx_cb(data, length);
+	if (length > 0) {
+		handle_ble_rx_frame(data, length);
 	}
 
 	return BT_GATT_ITER_CONTINUE;
@@ -344,8 +574,8 @@ static void nus_received_cb(struct bt_conn *conn, const void *data, uint16_t len
 	if (app_config_traffic_log_enabled()) {
 		LOG_INF("BLE RX (Periph): %u B", len);
 	}
-	if (app_rx_cb && len > 0) {
-		app_rx_cb(data, len);
+	if (len > 0) {
+		handle_ble_rx_frame(data, len);
 	}
 }
 
@@ -386,6 +616,7 @@ static void connected_cb(struct bt_conn *conn, uint8_t err)
 	}
 
 	LOG_INF("BLE connected: %s", addr_str);
+	arq_reset();
 
 	if (active_role == APP_BLE_ROLE_CENTRAL) {
 		int sec_err = bt_conn_set_security(conn, BT_SECURITY_L2);
@@ -417,6 +648,7 @@ static void disconnected_cb(struct bt_conn *conn, uint8_t reason)
 	central_ready = false;
 	nus_rx_handle = 0;
 	nus_tx_handle = 0;
+	arq_reset();
 
 	k_work_submit(&restart_role_work);
 }
@@ -493,6 +725,7 @@ int ble_uart_init(enum app_ble_role role, const char *device_name, ble_uart_rx_c
 
 	k_work_init(&restart_role_work, restart_role_handler);
 	k_work_init_delayable(&pairing_timeout_work, pairing_timeout_handler);
+	k_work_init_delayable(&retx_work, retx_work_handler);
 
 	if (active_role == APP_BLE_ROLE_PERIPHERAL) {
 		err = bt_nus_cb_register(&nus_callbacks, NULL);
@@ -541,35 +774,65 @@ int ble_uart_init(enum app_ble_role role, const char *device_name, ble_uart_rx_c
 
 int ble_uart_send(const uint8_t *data, size_t len)
 {
+	uint8_t pkt[WUART_PKT_MAX];
+	size_t pkt_len;
+	uint16_t seq;
 	int err;
 
 	if (!active_conn || !data || len == 0) {
 		return -ENOTCONN;
 	}
+	if (active_role == APP_BLE_ROLE_PERIPHERAL && !nus_notif_enabled) {
+		LOG_WRN("BLE TX (Periph) skipped: notifications disabled");
+		return -EACCES;
+	}
+	if (active_role == APP_BLE_ROLE_CENTRAL && (!central_ready || nus_rx_handle == 0)) {
+		LOG_WRN("BLE TX (Central) skipped: not ready");
+		return -ENOTCONN;
+	}
+	if (len > WUART_PKT_MAX - WUART_HDR_SIZE) {
+		return -EMSGSIZE;
+	}
 
-	if (active_role == APP_BLE_ROLE_PERIPHERAL) {
-		if (!nus_notif_enabled) {
-			LOG_WRN("BLE TX (Periph) skipped: notifications disabled");
-			return -EACCES;
-		}
-		err = bt_nus_send(active_conn, data, (uint16_t)len);
-		if (app_config_traffic_log_enabled() || (err && err != -ENOMEM && err != -EAGAIN)) {
-			LOG_INF("BLE TX (Periph->Central): %zu B (err=%d)", len, err);
+	k_mutex_lock(&arq_lock, K_FOREVER);
+	if (tx_win[tx_tail].active) {
+		k_mutex_unlock(&arq_lock);
+		return -EAGAIN;
+	}
+	seq = tx_seq;
+	pkt_len = wuart_build_pkt(pkt, WUART_PKT_DATA, seq, data, len);
+	k_mutex_unlock(&arq_lock);
+
+	err = ble_raw_send(pkt, pkt_len);
+	if (err) {
+		if (app_config_traffic_log_enabled() || (err != -ENOMEM && err != -EAGAIN)) {
+			LOG_INF("BLE TX (%s): %zu B (err=%d)",
+				active_role == APP_BLE_ROLE_PERIPHERAL ? "Periph->Central" : "Central->Periph",
+				len, err);
 		}
 		return err;
 	}
 
-	if (!central_ready || nus_rx_handle == 0) {
-		LOG_WRN("BLE TX (Central) skipped: not ready");
-		return -ENOTCONN;
+	k_mutex_lock(&arq_lock, K_FOREVER);
+	if (!tx_win[tx_tail].active && seq == tx_seq) {
+		tx_win[tx_tail].active = true;
+		tx_win[tx_tail].seq = seq;
+		tx_win[tx_tail].len = (uint16_t)pkt_len;
+		tx_win[tx_tail].retries = 0;
+		memcpy(tx_win[tx_tail].buf, pkt, pkt_len);
+		tx_tail = (tx_tail + 1U) % WUART_TX_WIN;
+		tx_seq++;
 	}
+	k_mutex_unlock(&arq_lock);
 
-	err = bt_gatt_write_without_response(active_conn, nus_rx_handle,
-					     data, (uint16_t)len, false);
-	if (app_config_traffic_log_enabled() || (err && err != -ENOMEM && err != -EAGAIN)) {
-		LOG_INF("BLE TX (Central->Periph): %zu B (err=%d)", len, err);
+	k_work_reschedule(&retx_work, K_MSEC(WUART_RETX_TIMEOUT_MS));
+
+	if (app_config_traffic_log_enabled()) {
+		LOG_INF("BLE TX (%s): seq=%u %zu B",
+			active_role == APP_BLE_ROLE_PERIPHERAL ? "Periph->Central" : "Central->Periph",
+			seq, len);
 	}
-	return err;
+	return 0;
 }
 
 void ble_uart_start_pairing(void)
@@ -630,4 +893,23 @@ void ble_uart_get_status(struct ble_uart_status *out)
 		strncpy(out->peer_addr, "Disconnected", sizeof(out->peer_addr));
 		out->mtu = 23;
 	}
+}
+
+size_t ble_uart_max_payload(void)
+{
+	size_t att_payload = 20U;
+
+	if (active_conn) {
+		uint16_t mtu = bt_gatt_get_mtu(active_conn);
+
+		if (mtu > 3U) {
+			att_payload = (size_t)(mtu - 3U);
+		}
+	}
+
+	if (att_payload > WUART_PKT_MAX) {
+		att_payload = WUART_PKT_MAX;
+	}
+
+	return (att_payload > WUART_HDR_SIZE) ? (att_payload - WUART_HDR_SIZE) : 1U;
 }

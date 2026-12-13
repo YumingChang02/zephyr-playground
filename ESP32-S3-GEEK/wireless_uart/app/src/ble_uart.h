@@ -46,4 +46,9 @@ int ble_uart_clear_bonds(void);
  */
 void ble_uart_get_status(struct ble_uart_status *out);
 
+/**
+ * @brief Return the maximum safe ATT payload size (MTU - 3) for the active link.
+ */
+size_t ble_uart_max_payload(void);
+
 #endif /* BLE_UART_H_ */

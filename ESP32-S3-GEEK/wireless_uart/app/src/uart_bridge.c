@@ -1,5 +1,6 @@
 #include "uart_bridge.h"
 #include "app_config.h"
+#include "ble_uart.h"
 
 #include <zephyr/device.h>
 #include <zephyr/drivers/uart.h>
@@ -31,8 +32,13 @@ static void rx_flush_handler(struct k_work *work)
 
 	uint8_t buf[UART_BLE_CHUNK_MAX];
 	uint32_t len;
+	size_t chunk_max = ble_uart_max_payload();
 
-	while ((len = ring_buf_peek(&uart_rx_rb, buf, sizeof(buf))) > 0) {
+	if (chunk_max == 0U || chunk_max > sizeof(buf)) {
+		chunk_max = sizeof(buf);
+	}
+
+	while ((len = ring_buf_peek(&uart_rx_rb, buf, chunk_max)) > 0) {
 		if (app_rx_cb) {
 			int err = app_rx_cb(buf, len);
 
@@ -160,6 +166,7 @@ size_t uart_bridge_write(const uint8_t *data, size_t len)
 		return 0;
 	}
 
+	unsigned int key = irq_lock();
 	uint32_t put = ring_buf_put(&uart_tx_rb, data, (uint32_t)len);
 	uint32_t used = ring_buf_size_get(&uart_tx_rb);
 
@@ -169,6 +176,10 @@ size_t uart_bridge_write(const uint8_t *data, size_t len)
 
 	if (put < (uint32_t)len) {
 		stats.tx_drops += ((uint32_t)len - put);
+	}
+	irq_unlock(key);
+
+	if (put < (uint32_t)len) {
 		LOG_WRN("UART0 TX ring buffer full, dropped %u bytes", (uint32_t)len - put);
 	}
 
@@ -185,6 +196,7 @@ size_t uart_bridge_write(const uint8_t *data, size_t len)
 void uart_bridge_get_stats(struct uart_bridge_stats *out)
 {
 	if (out) {
+		unsigned int key = irq_lock();
 		uint32_t rx_cur = ring_buf_size_get(&uart_rx_rb);
 		uint32_t tx_cur = ring_buf_size_get(&uart_tx_rb);
 		uint32_t rx_max = (rx_peak_used > rx_cur) ? rx_peak_used : rx_cur;
@@ -194,6 +206,8 @@ void uart_bridge_get_stats(struct uart_bridge_stats *out)
 		tx_peak_used = tx_cur;
 
 		*out = stats;
+		irq_unlock(key);
+
 		out->rx_buf_pct = (uint8_t)((rx_max * 100U) / UART_RB_SIZE);
 		out->tx_buf_pct = (uint8_t)((tx_max * 100U) / UART_RB_SIZE);
 	}

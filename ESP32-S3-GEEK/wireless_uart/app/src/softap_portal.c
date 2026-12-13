@@ -3,6 +3,7 @@
 #include "ble_uart.h"
 #include "uart_bridge.h"
 
+#include <ctype.h>
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -228,15 +229,95 @@ static void handle_get_index(int client)
 	send_http_response(client, "200 OK", "text/html", html);
 }
 
+static bool starts_with_ci(const char *s, const char *prefix)
+{
+	while (*prefix) {
+		if (tolower((unsigned char)*s) != tolower((unsigned char)*prefix)) {
+			return false;
+		}
+		s++;
+		prefix++;
+	}
+	return true;
+}
+
+static size_t parse_content_length(const char *headers, size_t hdr_len)
+{
+	const char *p = headers;
+	const char *end = headers + hdr_len;
+
+	while (p < end) {
+		const char *line_end = memchr(p, '\n', (size_t)(end - p));
+		size_t line_len = line_end ? (size_t)(line_end - p) : (size_t)(end - p);
+
+		if (line_len > 15 && starts_with_ci(p, "Content-Length:")) {
+			return (size_t)strtoul(p + 15, NULL, 10);
+		}
+		if (!line_end) {
+			break;
+		}
+		p = line_end + 1;
+	}
+	return 0;
+}
+
+static int recv_http_request(int client, char *req, size_t req_sz)
+{
+	size_t total = 0;
+	size_t expected_total = 0;
+	bool headers_done = false;
+
+	while (total < req_sz - 1) {
+		struct zsock_pollfd pfd = {
+			.fd = client,
+			.events = ZSOCK_POLLIN,
+		};
+		int poll_rc = zsock_poll(&pfd, 1, 500);
+
+		if (poll_rc <= 0) {
+			break;
+		}
+
+		int n = zsock_recv(client, req + total, req_sz - 1 - total, 0);
+
+		if (n <= 0) {
+			break;
+		}
+		total += (size_t)n;
+		req[total] = '\0';
+
+		if (!headers_done) {
+			char *hdr_end = strstr(req, "\r\n\r\n");
+
+			if (hdr_end) {
+				size_t hdr_len = (size_t)(hdr_end + 4 - req);
+				size_t content_len = parse_content_length(req, hdr_len);
+
+				headers_done = true;
+				expected_total = hdr_len + content_len;
+				if (expected_total > req_sz - 1) {
+					expected_total = req_sz - 1;
+				}
+			}
+		}
+
+		if (headers_done && total >= expected_total) {
+			break;
+		}
+	}
+
+	req[total] = '\0';
+	return (int)total;
+}
+
 static void handle_http_client(int client)
 {
-	char req[1024];
-	int len = zsock_recv(client, req, sizeof(req) - 1, 0);
+	char req[2048];
+	int len = recv_http_request(client, req, sizeof(req));
 
 	if (len <= 0) {
 		return;
 	}
-	req[len] = '\0';
 	reset_inactivity_timer();
 
 	char *body = strstr(req, "\r\n\r\n");
