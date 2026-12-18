@@ -397,7 +397,7 @@ def main() -> int:
     parser.add_argument("--baud", type=int, default=115200, help="UART0 baud rate (default: 115200)")
     parser.add_argument("--pings", type=int, default=50, help="Number of RTT pings (default: 50)")
     parser.add_argument("--duration", type=float, default=15.0, help="Seconds per sustained sweep step (default: 15, 0=skip)")
-    parser.add_argument("--inflight", type=int, nargs="+", default=[1024, 2048, 4096, 8192, 16384], help="Max-inflight window sizes to sweep (default: 1024 2048 4096 8192)")
+    parser.add_argument("--inflight", type=int, nargs="+", default=[2**(10+i) for i in range(10)], help="Max-inflight window sizes to sweep (default: 1024 2048 4096 8192)")
     parser.add_argument("--blast-kilobytes", type=int, default=1024, help="Kilobytes for zero-wait blast stress test (default: 1024, 0=skip)")
     parser.add_argument("--full-unicode", action="store_true", help="Sweep all valid Unicode scalar values (U+0000..U+10FFFF) in UTF-8/16LE/32BE")
     parser.add_argument("--unicode-stride", type=int, default=1, help="Code point stride for --full-unicode (default: 1 = every code point)")

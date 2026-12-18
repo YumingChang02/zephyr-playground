@@ -10,12 +10,14 @@ from __future__ import annotations
 
 import argparse
 import collections
+import csv
 import re
 import signal
 import sys
 import threading
 import time
-from typing import Deque, Optional
+from pathlib import Path
+from typing import Any, Deque, Optional, TextIO
 
 import serial
 
@@ -43,6 +45,7 @@ class ContinuousTester:
         chunk_size: int,
         interval_s: float,
         duration_s: float,
+        csv_path: Optional[str] = None,
     ) -> None:
         self.uart_port = uart_port
         self.esp_port = esp_port
@@ -52,6 +55,7 @@ class ContinuousTester:
         self.chunk_size = chunk_size
         self.interval_s = interval_s
         self.duration_s = duration_s
+        self.csv_path = csv_path
 
         self.stop_event = threading.Event()
         self.lock = threading.Lock()
@@ -199,6 +203,22 @@ class ContinuousTester:
 
         esp_ser: Optional[serial.Serial] = None
         esp_thread: Optional[threading.Thread] = None
+        csv_file: Optional[TextIO] = None
+        csv_writer: Optional[Any] = None
+
+        if self.csv_path:
+            p = Path(self.csv_path)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            write_header = not p.exists() or p.stat().st_size == 0
+            csv_file = p.open("a", newline="", encoding="utf-8")
+            csv_writer = csv.writer(csv_file)
+            if write_header:
+                csv_writer.writerow([
+                    "timestamp", "elapsed_s", "rx_kbps", "tx_bytes", "rx_bytes",
+                    "inflight_bytes", "gap_pct", "err_pct", "fec_n", "pkt_tier",
+                    "pkt_size_bytes", "esp_retx_interval", "esp_retx_total",
+                ])
+                csv_file.flush()
 
         with serial.Serial(self.uart_port, baudrate=self.baud, timeout=0.1) as uart_ser:
             time.sleep(0.1)
@@ -259,6 +279,7 @@ class ContinuousTester:
                             pkt_size = self.pkt_size
                             pkt_tier = self.pkt_tier
                             retx_int = self.esp_retx_interval
+                            retx_tot = self.esp_retx_total
                             self.esp_retx_interval = 0
 
                         d_tx = tx - last_tx
@@ -291,6 +312,23 @@ class ContinuousTester:
                             f"gap={drop_pct:.2f}% err={mis_pct:.2f}%{esp_info}",
                             flush=True,
                         )
+                        if csv_writer is not None and csv_file is not None:
+                            csv_writer.writerow([
+                                time.strftime("%Y-%m-%d %H:%M:%S"),
+                                f"{now - t_start:.2f}",
+                                f"{rx_kbps:.2f}",
+                                tx,
+                                rx,
+                                cur_inflight,
+                                f"{drop_pct:.3f}",
+                                f"{mis_pct:.3f}",
+                                "" if fec_n is None else fec_n,
+                                "" if pkt_tier is None else pkt_tier,
+                                "" if pkt_size is None else pkt_size,
+                                retx_int,
+                                retx_tot,
+                            ])
+                            csv_file.flush()
 
                         last_report = now
                         last_tx = tx
@@ -303,6 +341,8 @@ class ContinuousTester:
                     esp_thread.join(timeout=1.0)
                 if esp_ser is not None:
                     esp_ser.close()
+                if csv_file is not None:
+                    csv_file.close()
 
         elapsed = max(0.001, time.perf_counter() - t_start)
         with self.lock:
@@ -355,6 +395,7 @@ def main() -> int:
     parser.add_argument("--chunk-size", type=int, default=240, help="Write chunk size in bytes (default: 240)")
     parser.add_argument("--interval", type=float, default=5.0, help="Stats print interval in seconds (default: 5.0)")
     parser.add_argument("--duration", type=float, default=0.0, help="Optional duration in seconds (default: 0 = forever)")
+    parser.add_argument("--csv", default=None, help="Optional CSV output path to stream interval stats")
     args = parser.parse_args()
 
     tester = ContinuousTester(
@@ -366,6 +407,7 @@ def main() -> int:
         chunk_size=args.chunk_size,
         interval_s=args.interval,
         duration_s=args.duration,
+        csv_path=args.csv,
     )
 
     def _sig_handler(_signum: int, _frame: object) -> None:
