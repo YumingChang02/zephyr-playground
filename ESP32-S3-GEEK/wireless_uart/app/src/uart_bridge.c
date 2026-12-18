@@ -227,8 +227,22 @@ static void uart_isr(const struct device *dev, void *user_data)
 static void init_psram_queues(void)
 {
 #ifdef CONFIG_ESP_SPIRAM
-	uint32_t cap = CONFIG_APP_UART_PSRAM_RB_SIZE;
-	uint8_t *rx_mem = shared_multi_heap_alloc(SMH_REG_ATTR_EXTERNAL, cap);
+	static const uint32_t try_sizes[] = {
+		CONFIG_APP_UART_PSRAM_RB_SIZE,
+		786432U,
+		524288U,
+		262144U,
+	};
+	uint32_t cap = 0;
+	uint8_t *rx_mem = NULL;
+
+	for (size_t i = 0; i < ARRAY_SIZE(try_sizes); i++) {
+		rx_mem = shared_multi_heap_alloc(SMH_REG_ATTR_EXTERNAL, try_sizes[i]);
+		if (rx_mem) {
+			cap = try_sizes[i];
+			break;
+		}
+	}
 
 	if (rx_mem) {
 		ring_buf_init(&psram_rx_rb, cap, rx_mem);
