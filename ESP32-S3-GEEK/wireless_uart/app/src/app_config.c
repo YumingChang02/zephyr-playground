@@ -14,7 +14,7 @@ static struct app_config_data current_cfg = {
 	.uart_baudrate = CONFIG_APP_UART_BAUDRATE,
 	.device_name = CONFIG_BT_DEVICE_NAME,
 	.traffic_log = false,
-	.tx_win = 4,
+	.tx_win = 8,
 	.retry_hi = 15,
 	.retry_lo = 2,
 	.ema_sec = 60,
@@ -193,7 +193,7 @@ int app_config_save(const struct app_config_data *cfg)
 		return err;
 	}
 
-	uint8_t win_val = (cfg->tx_win >= 1 && cfg->tx_win <= 8) ? cfg->tx_win : 4;
+	uint8_t win_val = (cfg->tx_win >= 1 && cfg->tx_win <= 12) ? cfg->tx_win : 8;
 
 	err = settings_save_one("wuart/txwin", &win_val, sizeof(win_val));
 	if (err) {

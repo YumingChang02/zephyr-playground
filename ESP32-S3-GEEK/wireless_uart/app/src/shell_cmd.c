@@ -200,8 +200,8 @@ static int cmd_wuart_txwin(const struct shell *sh, size_t argc, char **argv)
 	ARG_UNUSED(argc);
 	unsigned long win = strtoul(argv[1], NULL, 10);
 
-	if (win < 1UL || win > 8UL) {
-		shell_error(sh, "Invalid tx_win %s (range: 1..8)", argv[1]);
+	if (win < 1UL || win > 12UL) {
+		shell_error(sh, "Invalid tx_win %s (range: 1..12)", argv[1]);
 		return -EINVAL;
 	}
 
