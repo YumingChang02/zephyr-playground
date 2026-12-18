@@ -103,6 +103,11 @@ static void rx_flush_handler(struct k_work *work)
 								    K_MSEC(2));
 					return;
 				}
+				if (err == -ENOTCONN || err == -EACCES) {
+					k_work_reschedule_for_queue(&uart_wq, &rx_flush_work,
+								    K_MSEC(5));
+					return;
+				}
 			}
 			if (app_config_traffic_log_enabled()) {
 				LOG_INF("UART0 RX -> BLE: %u B", len);
@@ -121,6 +126,10 @@ static void rx_flush_handler(struct k_work *work)
 
 			if (err == -ENOMEM || err == -EAGAIN || err == -ENOBUFS) {
 				k_work_reschedule_for_queue(&uart_wq, &rx_flush_work, K_MSEC(2));
+				return;
+			}
+			if (err == -ENOTCONN || err == -EACCES) {
+				k_work_reschedule_for_queue(&uart_wq, &rx_flush_work, K_MSEC(5));
 				return;
 			}
 		}

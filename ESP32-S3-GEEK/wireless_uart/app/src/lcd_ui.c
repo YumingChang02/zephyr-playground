@@ -274,7 +274,7 @@ void lcd_ui_update(const struct lcd_ui_state *state)
 		int box_w = (meta_scale == 2) ? 6 : 4;
 		int box_h = (meta_scale == 2) ? 12 : 7;
 		int box_gap = (meta_scale == 2) ? 3 : 2;
-		int boxes_w = 3 * box_w + 2 * box_gap;
+		int boxes_w = 4 * box_w + 3 * box_gap;
 		int boxes_x = (int)lcd_w - boxes_w - 8;
 		int pkt_x = boxes_x - (int)strlen(pkt_str) * meta_char_w - ((meta_scale == 2) ? 6 : 4);
 
@@ -283,7 +283,7 @@ void lcd_ui_update(const struct lcd_ui_state *state)
 		if (state->ble_connected) {
 			if (state->pkt_tier == 0U) {
 				tier_col = green;
-			} else if (state->pkt_tier == 1U) {
+			} else if (state->pkt_tier <= 2U) {
 				tier_col = amber;
 			} else {
 				tier_col = red;
@@ -294,7 +294,7 @@ void lcd_ui_update(const struct lcd_ui_state *state)
 		strip_draw_text(y0, 8, y_tx, tx_line, white, 2);
 		strip_draw_text(y0, 8, y_rx, rx_line, cyan, 2);
 		strip_draw_text(y0, pkt_x, y_rx + meta_y_off, pkt_str, tier_col, meta_scale);
-		for (int t = 0; t < 3; t++) {
+		for (int t = 0; t < 4; t++) {
 			int bx = boxes_x + t * (box_w + box_gap);
 			int by = y_rx + meta_y_off;
 			bool active = state->ble_connected && ((int)state->pkt_tier == t);
