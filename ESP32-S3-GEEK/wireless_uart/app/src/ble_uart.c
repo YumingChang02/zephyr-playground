@@ -35,7 +35,7 @@ LOG_MODULE_REGISTER(ble_uart, LOG_LEVEL_INF);
 #define WUART_RETX_CI_MULT 4U
 #define WUART_RETX_MIN_MS 120U
 #define WUART_RETX_MAX_MS 400U
-#define WUART_MAX_RETRIES 10U
+#define WUART_MAX_RETRIES 30U
 #define WUART_ADAPT_DOWN_COOLDOWN_MS 10000
 #define WUART_ADAPT_UP_COOLDOWN_MS 30000
 
@@ -417,7 +417,6 @@ static void arq_reset(void)
 	ack_pending = false;
 	ack_pending_seq = 0;
 	ack_unacked_cnt = 0;
-	fec_tier = 0;
 	fec_tx_n = 0;
 	fec_tx_cnt = 0;
 	fec_tx_base_seq = 0;

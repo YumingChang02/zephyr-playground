@@ -187,11 +187,6 @@ class ContinuousTester:
             return
 
         if RE_CONN.search(line):
-            if "BLE connected:" in line or "BLE disconnected" in line:
-                with self.lock:
-                    self.fec_n = 0
-                    self.pkt_tier = 0
-                    self.pkt_size = 232
             print(f"[{_ts()}] [ESP LINK] {line}", flush=True)
 
     def run(self) -> int:
