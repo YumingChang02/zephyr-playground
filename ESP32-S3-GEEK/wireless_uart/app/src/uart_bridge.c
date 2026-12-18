@@ -238,10 +238,11 @@ static void init_psram_queues(void)
 
 	if (psram_rx_active) {
 		psram_rb_cap = cap;
-		LOG_INF("UART0 PSRAM RX queue: %u B (TX using %u B SRAM)",
-			cap, UART_RB_SIZE);
+		LOG_INF("UART0 PSRAM RX queue: %u B (space=%u, TX using %u B SRAM)",
+			cap, ring_buf_space_get(&psram_rx_rb), UART_RB_SIZE);
 	} else {
-		LOG_WRN("PSRAM RX init failed; using %u B SRAM queues", UART_RB_SIZE);
+		LOG_WRN("PSRAM RX init failed (space=%u); using %u B SRAM queues",
+			ring_buf_space_get(&psram_rx_rb), UART_RB_SIZE);
 	}
 #endif
 }
