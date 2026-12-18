@@ -22,10 +22,10 @@ config APP_UART_RB_SIZE
 	  Size in bytes of each internal SRAM ring buffer (RX and TX) for UART0 ISR.
 
 config APP_UART_PSRAM_RB_SIZE
-	int "Hardware UART0 PSRAM TX queue size (bytes)"
+	int "Hardware UART0 PSRAM RX queue size (bytes)"
 	default 983040
 	help
-	  Size in bytes of the PSRAM TX ring buffer when CONFIG_ESP_SPIRAM=y.
+	  Size in bytes of the PSRAM RX ring buffer when CONFIG_ESP_SPIRAM=y.
 
 config APP_BLE_PAIRING_TIMEOUT_SEC
 	int "BLE pairing window duration (seconds)"
