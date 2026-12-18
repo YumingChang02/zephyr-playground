@@ -1388,6 +1388,8 @@ void ble_uart_get_status(struct ble_uart_status *out)
 				  out->peer_addr, sizeof(out->peer_addr));
 		out->mtu = bt_gatt_get_mtu(active_conn);
 		out->pkt_tier = pkt_tier;
+		out->fec_tier = fec_tier;
+		out->fec_n = fec_tiers[(fec_tier < ARRAY_SIZE(fec_tiers)) ? fec_tier : 0U];
 	} else {
 		strncpy(out->peer_addr, "Disconnected", sizeof(out->peer_addr));
 		out->mtu = 23;

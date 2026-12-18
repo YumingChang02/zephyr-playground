@@ -33,6 +33,7 @@ static int cmd_wuart_status(const struct shell *sh, size_t argc, char **argv)
 	shell_print(sh, "mtu=%u", ble.mtu);
 	shell_print(sh, "pkt_size=%u", ble.pkt_size);
 	shell_print(sh, "pkt_tier=%u (0:232B 1:180B 2:128B 3:64B)", ble.pkt_tier);
+	shell_print(sh, "fec_tier=%u (N=%u, 0=OFF)", ble.fec_tier, ble.fec_n);
 	shell_print(sh, "tx_win=%u", ble_uart_get_tx_win());
 	shell_print(sh, "retry_pct=%u", ble.retry_pct);
 	shell_print(sh, "retry_hi=%u", rhi);

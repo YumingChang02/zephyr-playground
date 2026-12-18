@@ -235,6 +235,8 @@ int main(void)
 			.retry_pct = retry_pct,
 			.pkt_tier = ble.pkt_tier,
 			.pkt_size = ble.pkt_size,
+			.fec_tier = ble.fec_tier,
+			.fec_n = ble.fec_n,
 		};
 
 		lcd_ui_update(&ui_state);

@@ -22,6 +22,8 @@ struct lcd_ui_state {
 	uint8_t retry_pct;
 	uint8_t pkt_tier;
 	uint16_t pkt_size;
+	uint8_t fec_tier;
+	uint8_t fec_n;
 };
 
 /**

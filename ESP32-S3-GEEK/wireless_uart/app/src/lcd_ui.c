@@ -215,6 +215,7 @@ void lcd_ui_update(const struct lcd_ui_state *state)
 	char tx_line[32];
 	char rx_line[32];
 	char pkt_str[12];
+	char fec_str[12];
 	char buf_line[20];
 	char err_line[24];
 
@@ -228,6 +229,11 @@ void lcd_ui_update(const struct lcd_ui_state *state)
 	format_bps(tx_line, sizeof(tx_line), "TX", state->tx_bps);
 	format_bps(rx_line, sizeof(rx_line), "RX", state->rx_bps);
 	snprintf(pkt_str, sizeof(pkt_str), "%uB", state->pkt_size);
+	if (state->fec_n > 0U) {
+		snprintf(fec_str, sizeof(fec_str), "F:%u", state->fec_n);
+	} else {
+		snprintf(fec_str, sizeof(fec_str), "F:OFF");
+	}
 	snprintf(buf_line, sizeof(buf_line), buf_alert ? "BUF!%u%%" : "BUF:%u%%", pct);
 	snprintf(err_line, sizeof(err_line), "D:%u%% R:%u%%", dpct, rpct);
 
@@ -277,8 +283,10 @@ void lcd_ui_update(const struct lcd_ui_state *state)
 		int boxes_w = 4 * box_w + 3 * box_gap;
 		int boxes_x = (int)lcd_w - boxes_w - 8;
 		int pkt_x = boxes_x - (int)strlen(pkt_str) * meta_char_w - ((meta_scale == 2) ? 6 : 4);
+		int fec_x = boxes_x - (int)strlen(fec_str) * meta_char_w - ((meta_scale == 2) ? 6 : 4);
 
 		uint16_t tier_col = muted;
+		uint16_t fec_col = muted;
 
 		if (state->ble_connected) {
 			if (state->pkt_tier == 0U) {
@@ -288,10 +296,30 @@ void lcd_ui_update(const struct lcd_ui_state *state)
 			} else {
 				tier_col = red;
 			}
+			if (state->fec_tier == 0U) {
+				fec_col = green;
+			} else if (state->fec_tier <= 2U) {
+				fec_col = amber;
+			} else {
+				fec_col = red;
+			}
 		}
 
 		strip_fill_rect(y0, 0, y_div, lcd_w, 1, line_c);
 		strip_draw_text(y0, 8, y_tx, tx_line, white, 2);
+		strip_draw_text(y0, fec_x, y_tx + meta_y_off, fec_str, fec_col, meta_scale);
+		for (int t = 0; t < 4; t++) {
+			int bx = boxes_x + t * (box_w + box_gap);
+			int by = y_tx + meta_y_off;
+			bool active = state->ble_connected && ((int)state->fec_tier == t);
+
+			strip_fill_rect(y0, bx, by, box_w, box_h,
+					active ? fec_col : line_c);
+			if (!active && box_w > 2 && box_h > 2) {
+				strip_fill_rect(y0, bx + 1, by + 1,
+						box_w - 2, box_h - 2, bg);
+			}
+		}
 		strip_draw_text(y0, 8, y_rx, rx_line, cyan, 2);
 		strip_draw_text(y0, pkt_x, y_rx + meta_y_off, pkt_str, tier_col, meta_scale);
 		for (int t = 0; t < 4; t++) {
