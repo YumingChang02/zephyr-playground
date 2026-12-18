@@ -1002,20 +1002,32 @@ static void draw_string_scaled(uint16_t *buf, int buf_w, int buf_h,
 	}
 }
 
-static void render_gauge_bar(int x, int y, uint32_t pct, uint16_t fill_color)
+static void render_dual_gauge_bar(int x, int y, uint32_t pct1, uint32_t pct2,
+                                  uint16_t fill_color1, uint16_t fill_color2)
 {
-	if (pct > 100U) pct = 100U;
+	if (pct1 > 100U) pct1 = 100U;
+	if (pct2 > 100U) pct2 = 100U;
+
 	uint16_t border_color = rgb565(14, 28, 14);
 	uint16_t empty_color  = rgb565(0, 0, 0);
-	uint32_t fill_w = (pct * (GAUGE_BAR_W - 2)) / 100U;
+
+	/* Stacked full-width bars: top (row 1..18) = M1, gap (row 19..20), bottom (row 21..38) = M2 */
+	const int mid = GAUGE_BAR_H / 2; /* 20 */
+	const uint32_t inner_w = GAUGE_BAR_W - 2;
+	uint32_t fill_w1 = (pct1 * inner_w) / 100U;
+	uint32_t fill_w2 = (pct2 * inner_w) / 100U;
 
 	for (int row = 0; row < GAUGE_BAR_H; row++) {
 		for (int col = 0; col < GAUGE_BAR_W; col++) {
 			int idx = row * GAUGE_BAR_W + col;
 			if (row == 0 || row == GAUGE_BAR_H - 1 || col == 0 || col == GAUGE_BAR_W - 1) {
 				g_bar_buf[idx] = border_color;
+			} else if (row == mid - 1 || row == mid) {
+				g_bar_buf[idx] = empty_color;
+			} else if (row < mid - 1) {
+				g_bar_buf[idx] = ((uint32_t)(col - 1) < fill_w1) ? fill_color1 : empty_color;
 			} else {
-				g_bar_buf[idx] = ((uint32_t)(col - 1) < fill_w) ? fill_color : empty_color;
+				g_bar_buf[idx] = ((uint32_t)(col - 1) < fill_w2) ? fill_color2 : empty_color;
 			}
 		}
 	}
@@ -1173,7 +1185,7 @@ static void display_thread_fn(void *p1, void *p2, void *p3)
 	uint16_t color_rpm_red = rgb565(0, 45, 31);
 	uint16_t color_pwr_inc = rgb565(31, 32, 0);
 
-	uint32_t s_pwm = 0, s_fg = 0;
+	uint32_t s_pwm1 = 0, s_pwm2 = 0, s_fg1 = 0, s_fg2 = 0;
 	uint32_t s_m1_red = 0, s_m1_inc = 0;
 	uint32_t s_m2_red = 0, s_m2_inc = 0;
 
@@ -1185,8 +1197,10 @@ static void display_thread_fn(void *p1, void *p2, void *p3)
 			k_spin_unlock(&motor_state_lock, sk);
 		}
 
-		uint32_t max_rpm = g_air_cal[0].valid ? g_air_cal[0].max_rpm_103_ceil : CONFIG_APP_MAX_FG_RPM;
-		uint32_t fg_pct  = (max_rpm > 0U) ? ((ms.motor_rpm[0] * 100U) / max_rpm) : 0U;
+		uint32_t max_rpm1 = g_air_cal[0].valid ? g_air_cal[0].max_rpm_103_ceil : CONFIG_APP_MAX_FG_RPM;
+		uint32_t max_rpm2 = g_air_cal[1].valid ? g_air_cal[1].max_rpm_103_ceil : CONFIG_APP_MAX_FG_RPM;
+		uint32_t fg1_pct  = (max_rpm1 > 0U) ? ((ms.motor_rpm[0] * 100U) / max_rpm1) : 0U;
+		uint32_t fg2_pct  = (max_rpm2 > 0U) ? ((ms.motor_rpm[1] * 100U) / max_rpm2) : 0U;
 
 		int32_t r1 = g_cl_rpm_diff_x10[0], p1_d = g_cl_pwr_diff_x10[0];
 		int32_t r2 = g_cl_rpm_diff_x10[1], p2_d = g_cl_pwr_diff_x10[1];
@@ -1195,16 +1209,23 @@ static void display_thread_fn(void *p1, void *p2, void *p3)
 		uint32_t m2_red = (r2 < 0) ? (uint32_t)((-r2) / 10) : 0U;
 		uint32_t m2_inc = (p2_d > 0) ? (uint32_t)(p2_d / 10) : 0U;
 
-		s_pwm    = (s_pwm * 3 + ms.pwm_pct[0]) / 4;
-		s_fg     = (s_fg * 3 + fg_pct) / 4;
+		s_pwm1   = (s_pwm1 * 3 + ms.pwm_pct[0]) / 4;
+		s_pwm2   = (s_pwm2 * 3 + ms.pwm_pct[1]) / 4;
+		s_fg1    = (s_fg1 * 3 + fg1_pct) / 4;
+		s_fg2    = (s_fg2 * 3 + fg2_pct) / 4;
 		s_m1_red = (s_m1_red * 3 + m1_red) / 4;
 		s_m1_inc = (s_m1_inc * 3 + m1_inc) / 4;
 		s_m2_red = (s_m2_red * 3 + m2_red) / 4;
 		s_m2_inc = (s_m2_inc * 3 + m2_inc) / 4;
 
-		/* 4 Stacked Bars on Left: Y = 2..41, 45..84, 88..127, 131..170 */
-		render_gauge_bar(GAUGE_BAR_X, 2, s_pwm, color_pwm);
-		render_gauge_bar(GAUGE_BAR_X, 45, s_fg, color_fg);
+		/* 4 Stacked Bars on Left:
+		 * Row 1 (Y=2):   | pwm1 | pwm2 |
+		 * Row 2 (Y=45):  | rpm1 | rpm2 |
+		 * Row 3 (Y=88):  |  Motor 1 load bar  |
+		 * Row 4 (Y=131): |  Motor 2 load bar  |
+		 */
+		render_dual_gauge_bar(GAUGE_BAR_X, 2, s_pwm1, s_pwm2, color_pwm, color_pwm);
+		render_dual_gauge_bar(GAUGE_BAR_X, 45, s_fg1, s_fg2, color_fg, color_fg);
 		render_load_bar(GAUGE_BAR_X, 88, s_m1_red, s_m1_inc, color_rpm_red, color_pwr_inc);
 		render_load_bar(GAUGE_BAR_X, 131, s_m2_red, s_m2_inc, color_rpm_red, color_pwr_inc);
 
@@ -1326,9 +1347,10 @@ static const char INDEX_HTML[] =
 "<style>"
 "*{box-sizing:border-box;margin:0;padding:0}"
 "body{font-family:system-ui,-apple-system,sans-serif;background:#0f172a;color:#e2e8f0;padding:16px}"
-".hdr{display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;flex-wrap:wrap;gap:8px}"
-".hdr h1{font-size:1.15rem;color:#38bdf8}"
-".badge{font-size:.75rem;padding:4px 10px;border-radius:999px;background:#1e293b;border:1px solid #334155}"
+".hdr{background:#1e293b;border:1px solid #334155;border-radius:10px;padding:10px 14px;display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;flex-wrap:wrap;gap:10px}"
+".hdr h1{font-size:1.1rem;color:#38bdf8}"
+".hdr-r{display:flex;align-items:center;gap:8px;flex-wrap:wrap}"
+".badge{font-size:.75rem;padding:4px 10px;border-radius:999px;background:#0f172a;border:1px solid #334155}"
 ".grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:14px;margin-bottom:14px}"
 ".card{background:#1e293b;border:1px solid #334155;border-radius:10px;padding:14px}"
 ".card h2{font-size:.95rem;color:#94a3b8;margin-bottom:10px;display:flex;justify-content:space-between}"
@@ -1345,7 +1367,11 @@ static const char INDEX_HTML[] =
 "th,td{border-bottom:1px solid #334155;padding:4px 6px;text-align:right}th{color:#94a3b8}"
 "</style></head><body>"
 "<div class='hdr'><h1>ESP32-C5 Dual-Motor Passive-Reduce (" FW_VERSION ")</h1>"
-"<span class='badge' id='st'>Connecting...</span></div>"
+"<div class='hdr-r'><span class='badge' id='st'>Connecting...</span>"
+"<input type='file' id='otaf' accept='.bin' style='width:205px'>"
+"<button onclick='doOta()'>Upload OTA (.signed.bin)</button>"
+"<button class='danger' onclick='fetch(\"/api/reboot\",{method:\"POST\"})'>Reboot</button>"
+"<span id='otast' style='font-size:.8rem'></span></div></div>"
 "<div class='grid'>"
 "<div class='card'><h2><span>Motor 1 (FG1=GPIO0 / PWM1=GPIO1 / INA260@0x41)</span><span id='cl1'>--</span></h2>"
 "<div class='stats'>"
@@ -1390,13 +1416,6 @@ static const char INDEX_HTML[] =
 "</div>"
 "<div class='row'><button onclick='saveCl()'>Apply Closed-Loop Config</button></div>"
 "</div>"
-"<div class='card'><h2>Firmware OTA & System</h2>"
-"<div class='row'>"
-"<input type='file' id='otaf' accept='.bin' style='width:240px'>"
-"<button onclick='doOta()'>Upload OTA (.signed.bin)</button>"
-"<button class='danger' onclick='fetch(\"/api/reboot\",{method:\"POST\"})'>Reboot</button>"
-"<span id='otast' style='font-size:.8rem'></span>"
-"</div></div>"
 "<script>"
 "const es=new EventSource('/events');"
 "es.onmessage=e=>{const d=JSON.parse(e.data);"

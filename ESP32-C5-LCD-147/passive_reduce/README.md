@@ -1,0 +1,99 @@
+# Waveshare ESP32-C5-LCD-1.47 Dual-Motor Passive-Reduce & Telemetry System
+
+A single-core multithreaded Zephyr RTOS application for the **Waveshare ESP32-C5-LCD-1.47** development board (`esp32c5_devkitc/esp32c5/hpcore`), supporting dual BLDC motor PWM/FG control, dual `INA260` power telemetry, closed-loop `passive_reduce` control, ST7789 LCD display, FAT32 MicroSD logging, Wi-Fi HTTP/SSE dashboard, and MCUboot OTA updates.
+
+---
+
+## 1. Hardware Architecture & Schematic Reference
+
+### Power Tree
+| Stage | Component | Details |
+| :--- | :--- | :--- |
+| **12V Input** | `DC1` (`DC-005-5A-2.5-SMT`) | 12V DC barrel jack with `C9` (100 µF) bulk capacitor and `D2` (`SMAJ15A`) TVS protection |
+| **12V → 5V Buck** | `U3` (`AP63205WU-7`) | Synchronous buck converter (`L1` 4.7 µH, `C8` 10 µF, `C12` 100 nF BST, `C13`+`C14` 22 µF × 2) feeding `U10` `5V` (pin 9) |
+| **3.3V Logic Rail** | `U10` onboard LDO | `3V3` (pin 7) powers `INA260` `VS`, `I2C` pull-ups (`R9`, `R12`), and `FG` pull-ups (`R1`, `R2`) |
+
+### On-board Peripherals (`U10`: Waveshare ESP32-C5-LCD-1.47)
+| Function | GPIO Pin | Description |
+| :--- | :--- | :--- |
+| **SPI2 SCLK** | `GPIO 7` | Shared SPI2 Clock (LCD + MicroSD) |
+| **SPI2 MOSI** | `GPIO 6` | Shared SPI2 MOSI Data Out (LCD + MicroSD) |
+| **SPI2 MISO** | `GPIO 5` | Shared SPI2 MISO Data In (MicroSD, left NC on carrier header) |
+| **LCD CS** | `GPIO 23` | ST7789 Display Chip Select |
+| **LCD DC** | `GPIO 24` | ST7789 Data / Command Control |
+| **LCD RST** | `GPIO 26` | ST7789 Hardware Reset |
+| **LCD BL** | `GPIO 10` | LCD Backlight PWM (LEDC CH2, 25 kHz, Active-High) |
+| **SD CS** | `GPIO 4` | MicroSD Card Chip Select (FAT32, left NC on carrier header) |
+| **RGB LED** | `GPIO 8` | On-board WS2812 User RGB LED |
+
+### Carrier Board Header Connections (`U10`)
+| Signal | `U10` Pin | GPIO | Schematic Details |
+| :--- | :--- | :--- | :--- |
+| **5V** | Pin 9 | — | 5V input from `U3` (`AP63205WU-7`) |
+| **GND** | Pin 8, `MOUNT1..4` | — | Common ground |
+| **3V3** | Pin 7 | — | 3.3V output to pull-ups & `INA260` `VS` |
+| **FG1** | Pin 6 | `GPIO 0` | Motor 1 tachometer input (`R1` 10 kΩ pull-up to `3V3`, falling-edge ISR) |
+| **PWM1** | Pin 5 | `GPIO 1` | Motor 1 PWM output (LEDC CH0, 25 kHz, Active-Low / inverted) |
+| **FG2** | Pin 4 | `GPIO 2` | Motor 2 tachometer input (`R2` 10 kΩ pull-up to `3V3`, falling-edge ISR) |
+| **PWM2** | Pin 3 | `GPIO 3` | Motor 2 PWM output (LEDC CH1, 25 kHz, Active-Low / inverted) |
+| **SDA** | Pin 15 | `GPIO 15` | `I2C0` Data (`R12` 3.3 kΩ pull-up to `3V3`) |
+| **SCL** | Pin 16 | `GPIO 27` | `I2C0` Clock (`R9` 3.3 kΩ pull-up to `3V3`) |
+| **TX / RX** | Pins 10, 11 | `TX` / `RX` | Routed to 3-pin UART header `H1` (`PZ254V-11-03P`: 1=`GND`, 2=`TX`, 3=`RX`) |
+| **NC** | Pins 1, 2, 12–14, 17, 18 | `GPIO 5`, `GPIO 4`, `USB_P/N`, `GPIO 9`, `RST`, `BOOT` | Intentionally unconnected on carrier |
+
+### Dual `INA260AIPW` Current / Voltage / Power Sensors
+Both sensors share `I2C0` (`SDA = GPIO 15`, `SCL = GPIO 27`, 400 kHz fast mode) with `VS = 3V3` and 100 nF decoupling (`C5`, `C4`), `VBUS` tied to `12V` (`IN+`), and `ALERT` unconnected:
+
+| Channel | RefDes | `A1` (Pin 4) | `A0` (Pin 5) | I2C Addr | Shunt Path |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Motor 1** | `U7` | `GND` | `3V3` (`R17` 10 kΩ) | `0x41` | `12V` (`IN+` pins 1–3) → `IN1-` (`IN-` pins 14–16) |
+| **Motor 2** | `U6` | `3V3` (`R14` 10 kΩ) | `GND` | `0x44` | `12V` (`IN+` pins 1–3) → `IN2-` (`IN-` pins 14–16) |
+
+### Motor Connectors (`B5B-PH-K-S(LF)(SN)`, 5-pin JST-PH)
+| Pin | `U9` (Motor 1) | `U8` (Motor 2) | Notes |
+| :--- | :--- | :--- | :--- |
+| **1** | `GND` | `GND` | Common ground |
+| **2** | `IN1-` | `IN2-` | 12V motor power via `INA260` |
+| **3** | `FG1` | `FG2` | Tachometer output (10 kΩ pull-up to `3V3`) |
+| **4** | `PWM1` | `PWM2` | 25 kHz PWM control (Active-Low) |
+| **5** | `NC` | `NC` | Unconnected |
+
+> **Notes:**
+> - **ESP32-C5 vs ESP32-C6 Pinout:** The ESP32-C5-LCD-1.47 does **not** share the same pinout as the ESP32-C6-LCD-1.47 (e.g., LCD `DC`/`RST`/`BL` are on `GPIO 24`/`26`/`10` instead of `15`/`21`/`22`, and `I2C0` is on `GPIO 15`/`27` instead of `GPIO 23`/`20`).
+> - **3.3V Logic Only:** All ESP32-C5 GPIOs are 3.3V. `FG1`/`FG2` and `SDA`/`SCL` are pulled up to `3V3`, never `12V` or `5V`.
+
+---
+
+## 2. Wi-Fi Configuration
+
+Wi-Fi credentials are stored in `app/credentials.conf` (ignored by Git):
+
+1. Copy the template:
+   ```bash
+   cp app/credentials.conf.template app/credentials.conf
+   ```
+2. Edit `app/credentials.conf`:
+   ```ini
+   CONFIG_APP_WIFI_SSID="YourNetworkSSID"
+   CONFIG_APP_WIFI_PSK="YourNetworkPassword"
+   ```
+
+---
+
+## 3. Building, Flashing & OTA
+
+From `ESP32-C5-LCD-147/`:
+
+```bash
+# Build (sysbuild + MCUboot signed OTA image)
+./build_ota.sh passive_reduce -p
+
+# Incremental build
+./build_ota.sh passive_reduce
+
+# Flash via west
+west flash -d passive_reduce/build
+
+# Over-the-air update (once device is on Wi-Fi)
+./ota.sh <device-ip> passive_reduce
+```

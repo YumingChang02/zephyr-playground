@@ -9,6 +9,8 @@
 #define STRINGIFY(x)        STRINGIFY_HELPER(x)
 #endif
 
+#define NUM_MOTORS 2
+
 /* Profile Actions */
 #define PWM_ACTION_SET_CONFIG_ONLY  0
 #define PWM_ACTION_START_PROFILE    1
@@ -23,18 +25,22 @@
 #define PROFILE_STAGE_DROP          4
 
 typedef struct {
-	uint32_t sample_id;
 	uint32_t motor_rpm;
-	int32_t  temp_mc;
 	uint32_t bus_mv;
 	int32_t  current_ma;
-	int64_t  uptime_ms;
+	uint32_t power_mw;
 	uint8_t  pwm_pct;
-	uint8_t  profile_stage;
-	uint16_t profile_elapsed_sec;
-	uint16_t profile_total_sec;
-	char     iso_time[32];
-	char     date_str[16];
+} motor_telemetry_t;
+
+typedef struct {
+	uint32_t          sample_id;
+	motor_telemetry_t m[NUM_MOTORS];
+	int64_t           uptime_ms;
+	uint8_t           profile_stage;
+	uint16_t          profile_elapsed_sec;
+	uint16_t          profile_total_sec;
+	char              iso_time[32];
+	char              date_str[16];
 } telemetry_full_t;
 
 #ifndef CONFIG_APP_MAX_FG_RPM
@@ -53,7 +59,7 @@ typedef struct {
 #define DEFAULT_PROF_T_DROP  0
 #define DEFAULT_PROF_TOTAL   (DEFAULT_PROF_T_LOW + DEFAULT_PROF_T_UP + DEFAULT_PROF_T_HIGH + DEFAULT_PROF_T_DROP)
 
-#define APP_MAX_CURRENT_MA   150
+#define APP_MAX_CURRENT_MA   2000
 
 typedef struct __attribute__((packed)) {
 	uint16_t t_low_sec;
@@ -62,8 +68,9 @@ typedef struct __attribute__((packed)) {
 	uint16_t t_drop_sec;
 	uint8_t  p_low_pct;
 	uint8_t  p_high_pct;
-	uint8_t  action;               /* PWM_ACTION_*                        */
+	uint8_t  action;               /* PWM_ACTION_* */
 	uint8_t  manual_pwm;           /* 0..100% when action == PWM_ACTION_MANUAL_PWM */
+	uint8_t  motor_mask;           /* bit 0 = M1, bit 1 = M2 (0x03 = both) */
 } pwm_profile_ctrl_t;
 
 #ifndef CONFIG_APP_CAL_WARMUP_MS
@@ -107,17 +114,17 @@ typedef struct {
 #define DEFAULT_CL_CUTOFF_SEC       360
 
 typedef struct {
-	uint8_t  start_pwm_pct;    /* initial test PWM at start of cycle (default 70%) */
-	uint8_t  lower_clip_pct;   /* clip PWM to 0% if speed <= this % of max RPM (default 25%) */
-	uint8_t  check_sec;        /* seconds between speed checks (default 2s) */
-	uint8_t  gain_down_pct;    /* PWM% jump scaling for speed-down (default 5%) */
-	int16_t  dn_thresh_pct;    /* % above baseline power to reduce / hold (default 25%) */
-	int8_t   cal_rpm_shift_pct;/* motor degradation RPM shift % */
-	int8_t   cal_pwr_shift_pct;/* motor degradation Power shift % */
-	uint8_t  rpm_drop_pct;     /* RPM must be this % below baseline to count as water */
-	uint8_t  dead_detect_sec;  /* seconds at start of cycle before detecting water/dry-run (default 5s) */
-	uint16_t stage_total_sec;  /* total cycle seconds before reset (default 90s) */
-	uint16_t cutoff_sec;       /* cut off motor to 0% after this many seconds (default 90s) */
+	uint8_t  start_pwm_pct;
+	uint8_t  lower_clip_pct;
+	uint8_t  check_sec;
+	uint8_t  gain_down_pct;
+	int16_t  dn_thresh_pct;
+	int8_t   cal_rpm_shift_pct;
+	int8_t   cal_pwr_shift_pct;
+	uint8_t  rpm_drop_pct;
+	uint8_t  dead_detect_sec;
+	uint16_t stage_total_sec;
+	uint16_t cutoff_sec;
 } closed_loop_ctrl_t;
 
 #endif /* TELEMETRY_H_ */

@@ -6,9 +6,9 @@
 
 / {
 	chosen {
-		/* Direct console output to onboard USB-C (USB Serial/JTAG) */
-		zephyr,console = &usb_serial;
-		zephyr,shell-uart = &usb_serial;
+		/* Console output on UART0 TX/RX pins (GPIO11/GPIO12 at 115200 baud) */
+		zephyr,console = &uart0;
+		zephyr,shell-uart = &uart0;
 		zephyr,display = &st7789v;
 	};
 
