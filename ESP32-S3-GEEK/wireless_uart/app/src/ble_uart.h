@@ -82,8 +82,8 @@ void ble_uart_get_adapt_thresholds(uint8_t *hi_pct, uint8_t *lo_pct);
 void ble_uart_get_pkt_counts(uint32_t *tx_pkts, uint32_t *retx_pkts);
 
 /**
- * @brief Periodically adapt BLE packet-size tier using EMA loss/retry percentage.
+ * @brief Periodically adapt BLE FEC and packet-size tier using fast (tighten) and slow (recover) EMA loss.
  */
-void ble_uart_adapt_step(uint8_t ema_loss_pct);
+void ble_uart_adapt_step(uint8_t fast_loss_pct, uint8_t slow_loss_pct);
 
 #endif /* BLE_UART_H_ */

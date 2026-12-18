@@ -83,15 +83,43 @@ class ContinuousTester:
 
             with self.lock:
                 self.rx_bytes += len(data)
-                for b in data:
-                    if self.expected_q:
-                        exp = self.expected_q.popleft()
-                        if b == exp:
-                            self.matched_bytes += 1
-                        else:
-                            self.mismatch_bytes += 1
-                    else:
+                idx = 0
+                n_data = len(data)
+                while idx < n_data:
+                    b = data[idx]
+                    if not self.expected_q:
                         self.mismatch_bytes += 1
+                        idx += 1
+                        continue
+                    exp = self.expected_q[0]
+                    if b == exp:
+                        self.expected_q.popleft()
+                        self.matched_bytes += 1
+                        idx += 1
+                        continue
+
+                    # Mismatch: try 4-byte resync against expected_q (e.g. after BLE drop)
+                    resynced = False
+                    if n_data - idx >= 4 and len(self.expected_q) >= 4:
+                        needle = data[idx : idx + 4]
+                        q_list = list(self.expected_q)
+                        limit = min(len(q_list) - 3, 8192)
+                        for skip in range(1, limit):
+                            if (
+                                q_list[skip] == needle[0]
+                                and q_list[skip + 1] == needle[1]
+                                and q_list[skip + 2] == needle[2]
+                                and q_list[skip + 3] == needle[3]
+                            ):
+                                for _ in range(skip):
+                                    self.expected_q.popleft()
+                                self.mismatch_bytes += skip
+                                resynced = True
+                                break
+                    if not resynced:
+                        self.expected_q.popleft()
+                        self.mismatch_bytes += 1
+                        idx += 1
 
     def _esp_log_worker(self, ser: serial.Serial) -> None:
         buf = bytearray()
@@ -155,6 +183,11 @@ class ContinuousTester:
             return
 
         if RE_CONN.search(line):
+            if "BLE connected:" in line or "BLE disconnected" in line:
+                with self.lock:
+                    self.fec_n = 0
+                    self.pkt_tier = 0
+                    self.pkt_size = 232
             print(f"[{_ts()}] [ESP LINK] {line}", flush=True)
 
     def run(self) -> int:

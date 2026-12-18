@@ -11,12 +11,14 @@ Setup:
 from __future__ import annotations
 
 import argparse
+import csv
 import os
 import statistics
 import sys
 import threading
 import time
-from typing import Tuple
+from pathlib import Path
+from typing import Any, List, Optional, Tuple
 
 import serial
 
@@ -400,7 +402,11 @@ def main() -> int:
     parser.add_argument("--full-unicode", action="store_true", help="Sweep all valid Unicode scalar values (U+0000..U+10FFFF) in UTF-8/16LE/32BE")
     parser.add_argument("--unicode-stride", type=int, default=1, help="Code point stride for --full-unicode (default: 1 = every code point)")
     parser.add_argument("--timeout", type=float, default=5.0, help="Per-step read timeout in seconds (default: 5.0)")
+    parser.add_argument("--csv", default=None, help="Optional CSV output path for test results")
     args = parser.parse_args()
+
+    csv_rows: List[List[Any]] = []
+    ts_str = time.strftime("%Y-%m-%d %H:%M:%S")
 
     print(f"Opening {args.port} at {args.baud} baud...")
     with serial.Serial(args.port, baudrate=args.baud, timeout=0.1) as ser:
@@ -426,11 +432,21 @@ def main() -> int:
             ("Long binary pattern (4096 B)", bytes(range(256)) * 16),
         ]
         for name, data in cases:
-            passed, _ = run_correctness_case(ser, name, data, args.timeout)
+            passed, elapsed = run_correctness_case(ser, name, data, args.timeout)
             ok = ok and passed
+            csv_rows.append([
+                ts_str, args.baud, "correctness", name,
+                "PASS" if passed else "FAIL", len(data), f"{elapsed:.4f}", "", "", "",
+            ])
 
         print("\n2. Round-trip latency test:")
-        ok = run_latency_test(ser, args.pings, args.timeout) and ok
+        t_lat0 = time.perf_counter()
+        lat_ok = run_latency_test(ser, args.pings, args.timeout)
+        ok = lat_ok and ok
+        csv_rows.append([
+            ts_str, args.baud, "latency", f"rtt_{args.pings}_pings",
+            "PASS" if lat_ok else "FAIL", "", f"{time.perf_counter() - t_lat0:.4f}", "", "", "",
+        ])
 
         best_inflight = 4096
         if args.duration > 0:
@@ -443,6 +459,11 @@ def main() -> int:
                 )
                 sweep_results.append((win, passed, kbps, nbytes))
                 ok = ok and passed
+                csv_rows.append([
+                    ts_str, args.baud, "sustained_sweep", f"window_{win}",
+                    "PASS" if passed else "FAIL", nbytes, f"{args.duration:.2f}",
+                    f"{kbps:.2f}", win, "",
+                ])
                 if passed and kbps > best_kbps:
                     best_kbps = kbps
                     best_inflight = win
@@ -455,13 +476,44 @@ def main() -> int:
 
         if args.blast_kilobytes > 0:
             print(f"\n4. Blast stress test ({args.blast_kilobytes} kB, max-inflight={best_inflight} B):")
-            ok = run_blast_test(
+            t_b0 = time.perf_counter()
+            blast_ok = run_blast_test(
                 ser, args.blast_kilobytes * 1024, args.baud, args.timeout, max_inflight=best_inflight
-            ) and ok
+            )
+            b_elapsed = time.perf_counter() - t_b0
+            b_bytes = args.blast_kilobytes * 1024
+            b_kbps = (b_bytes * 8.0) / b_elapsed / 1000.0 if blast_ok and b_elapsed > 0 else 0.0
+            ok = blast_ok and ok
+            csv_rows.append([
+                ts_str, args.baud, "blast", f"blast_{args.blast_kilobytes}kB",
+                "PASS" if blast_ok else "FAIL", b_bytes, f"{b_elapsed:.4f}",
+                f"{b_kbps:.2f}" if blast_ok else "", best_inflight, "",
+            ])
 
         if args.full_unicode:
             print(f"\n5. Full Unicode sweep (UTF-8 / UTF-16LE / UTF-32BE, max-inflight={best_inflight} B):")
-            ok = run_unicode_sweep(ser, args.baud, args.timeout, best_inflight, args.unicode_stride) and ok
+            t_u0 = time.perf_counter()
+            uni_ok = run_unicode_sweep(ser, args.baud, args.timeout, best_inflight, args.unicode_stride)
+            ok = uni_ok and ok
+            csv_rows.append([
+                ts_str, args.baud, "full_unicode", f"stride_{args.unicode_stride}",
+                "PASS" if uni_ok else "FAIL", "", f"{time.perf_counter() - t_u0:.4f}",
+                "", best_inflight, "",
+            ])
+
+    if args.csv:
+        csv_path = Path(args.csv)
+        csv_path.parent.mkdir(parents=True, exist_ok=True)
+        write_header = not csv_path.exists() or csv_path.stat().st_size == 0
+        with csv_path.open("a", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            if write_header:
+                writer.writerow([
+                    "timestamp", "baud", "section", "test_name", "status",
+                    "bytes", "duration_s", "kbps", "window_bytes", "details",
+                ])
+            writer.writerows(csv_rows)
+        print(f"CSV results appended to {csv_path}")
 
     print(f"\nResult: {'ALL PASSED' if ok else 'FAILED'}")
     return 0 if ok else 1

@@ -13,6 +13,7 @@
 #include <zephyr/settings/settings.h>
 #include <zephyr/sys/byteorder.h>
 #include <zephyr/sys/crc.h>
+#include <zephyr/sys/ring_buffer.h>
 
 LOG_MODULE_REGISTER(ble_uart, LOG_LEVEL_INF);
 
@@ -72,6 +73,7 @@ struct wuart_fec_rx_slot {
 };
 
 static K_MUTEX_DEFINE(arq_lock);
+static K_MUTEX_DEFINE(requeue_lock);
 static struct wuart_tx_slot tx_win[WUART_TX_WIN_MAX];
 static struct wuart_fec_rx_slot fec_rx_ring[WUART_FEC_RX_SLOTS];
 static uint8_t tx_head;
@@ -102,6 +104,8 @@ static uint32_t last_adapt_retx;
 static struct k_work_delayable retx_work;
 static struct k_work_delayable ack_work;
 static struct k_work_delayable fec_flush_work;
+static struct k_work_delayable requeue_work;
+RING_BUF_DECLARE(unacked_requeue_rb, WUART_TX_WIN_MAX * (WUART_PKT_MAX - WUART_HDR_SIZE));
 static enum app_ble_role active_role;
 static struct bt_conn *active_conn;
 
@@ -118,7 +122,7 @@ static uint32_t get_retx_timeout_ms(void)
 	return ms;
 }
 
-void ble_uart_adapt_step(uint8_t ema_loss_pct)
+void ble_uart_adapt_step(uint8_t fast_loss_pct, uint8_t slow_loss_pct)
 {
 	if (!active_conn) {
 		return;
@@ -141,8 +145,9 @@ void ble_uart_adapt_step(uint8_t ema_loss_pct)
 
 	uint8_t next_pkt = cur_pkt;
 	uint8_t next_fec = cur_fec;
+	uint8_t trigger_loss = fast_loss_pct;
 
-	if (ema_loss_pct >= hi) {
+	if (fast_loss_pct >= hi) {
 		if (retx <= last_adapt_retx ||
 		    now - last_adapt_ms < WUART_ADAPT_DOWN_COOLDOWN_MS) {
 			return;
@@ -153,10 +158,11 @@ void ble_uart_adapt_step(uint8_t ema_loss_pct)
 			next_pkt = cur_pkt + 1U;
 			next_fec = 1U; /* Keep light FEC (N=10) when stepping down packet size */
 		}
-	} else if (ema_loss_pct <= lo) {
+	} else if (slow_loss_pct <= lo) {
 		if (now - last_adapt_ms < WUART_ADAPT_UP_COOLDOWN_MS) {
 			return;
 		}
+		trigger_loss = slow_loss_pct;
 		if (cur_fec > 0U) {
 			next_fec = cur_fec - 1U;
 		} else if (cur_pkt > 0U) {
@@ -174,7 +180,7 @@ void ble_uart_adapt_step(uint8_t ema_loss_pct)
 		last_adapt_retx = retx;
 		LOG_INF("BLE FEC %s -> N=%u (loss=%u%%)",
 			next_fec > cur_fec ? "enabled/tightened" : "relaxed",
-			fec_tiers[next_fec], ema_loss_pct);
+			fec_tiers[next_fec], trigger_loss);
 	}
 
 	if (next_pkt != cur_pkt) {
@@ -186,7 +192,7 @@ void ble_uart_adapt_step(uint8_t ema_loss_pct)
 		last_adapt_retx = retx;
 		LOG_INF("BLE pkt size %s -> tier %u (%u B, loss=%u%%)",
 			next_pkt > cur_pkt ? "decreased" : "increased",
-			next_pkt, pkt_size_tiers[next_pkt], ema_loss_pct);
+			next_pkt, pkt_size_tiers[next_pkt], trigger_loss);
 	}
 }
 
@@ -273,6 +279,9 @@ static void central_subscribe_cb(struct bt_conn *conn, uint8_t err,
 	} else {
 		central_ready = true;
 		LOG_INF("Central: CCCD subscribe confirmed, ready for RX/TX");
+		if (!ring_buf_is_empty(&unacked_requeue_rb)) {
+			k_work_reschedule(&requeue_work, K_NO_WAIT);
+		}
 	}
 }
 
@@ -381,6 +390,22 @@ static void ack_work_handler(struct k_work *work)
 static void arq_reset(void)
 {
 	k_mutex_lock(&arq_lock, K_FOREVER);
+	for (uint8_t idx = 0; idx < WUART_TX_WIN_MAX; idx++) {
+		uint8_t slot_idx = (tx_head + idx) % WUART_TX_WIN_MAX;
+		struct wuart_tx_slot *s = &tx_win[slot_idx];
+
+		if (s->active && s->len > WUART_HDR_SIZE) {
+			k_mutex_lock(&requeue_lock, K_FOREVER);
+			uint32_t saved = ring_buf_put(&unacked_requeue_rb,
+						      s->buf + WUART_HDR_SIZE,
+						      s->len - WUART_HDR_SIZE);
+			k_mutex_unlock(&requeue_lock);
+			if (saved < (uint32_t)(s->len - WUART_HDR_SIZE)) {
+				LOG_WRN("Requeue buffer full, dropped %u B",
+					(unsigned)((s->len - WUART_HDR_SIZE) - saved));
+			}
+		}
+	}
 	memset(tx_win, 0, sizeof(tx_win));
 	memset(fec_rx_ring, 0, sizeof(fec_rx_ring));
 	tx_head = 0;
@@ -405,6 +430,7 @@ static void arq_reset(void)
 	k_work_cancel_delayable(&retx_work);
 	k_work_cancel_delayable(&ack_work);
 	k_work_cancel_delayable(&fec_flush_work);
+	k_work_cancel_delayable(&requeue_work);
 }
 
 static bool fec_prepare_pkt_locked(uint8_t *fec_pkt, size_t *fec_pkt_len,
@@ -898,6 +924,9 @@ static uint8_t discover_func(struct bt_conn *conn, const struct bt_gatt_attr *at
 		} else {
 			central_ready = true;
 			LOG_INF("Central subscribed to NUS TX (cccd=0x%04x)", attr->handle);
+			if (!ring_buf_is_empty(&unacked_requeue_rb)) {
+				k_work_reschedule(&requeue_work, K_NO_WAIT);
+			}
 		}
 		return BT_GATT_ITER_STOP;
 	}
@@ -1034,6 +1063,9 @@ static void nus_notif_enabled_cb(bool enabled, void *ctx)
 	ARG_UNUSED(ctx);
 	nus_notif_enabled = enabled;
 	LOG_INF("Peripheral: NUS notifications %s", enabled ? "enabled" : "disabled");
+	if (enabled && !ring_buf_is_empty(&unacked_requeue_rb)) {
+		k_work_reschedule(&requeue_work, K_NO_WAIT);
+	}
 }
 
 static void nus_received_cb(struct bt_conn *conn, const void *data, uint16_t len, void *ctx)
@@ -1209,6 +1241,8 @@ static void pairing_timeout_handler(struct k_work *work)
 	LOG_INF("BLE pairing window closed");
 }
 
+static void requeue_work_handler(struct k_work *work);
+
 int ble_uart_init(enum app_ble_role role, const char *device_name, ble_uart_rx_cb_t rx_cb)
 {
 	int err;
@@ -1221,6 +1255,7 @@ int ble_uart_init(enum app_ble_role role, const char *device_name, ble_uart_rx_c
 	k_work_init_delayable(&retx_work, retx_work_handler);
 	k_work_init_delayable(&ack_work, ack_work_handler);
 	k_work_init_delayable(&fec_flush_work, fec_flush_work_handler);
+	k_work_init_delayable(&requeue_work, requeue_work_handler);
 
 	if (active_role == APP_BLE_ROLE_PERIPHERAL) {
 		err = bt_nus_cb_register(&nus_callbacks, NULL);
@@ -1267,7 +1302,7 @@ int ble_uart_init(enum app_ble_role role, const char *device_name, ble_uart_rx_c
 	return 0;
 }
 
-int ble_uart_send(const uint8_t *data, size_t len)
+static int ble_uart_send_one(const uint8_t *data, size_t len)
 {
 	uint8_t pkt[WUART_PKT_MAX];
 	size_t pkt_len;
@@ -1394,6 +1429,68 @@ int ble_uart_send(const uint8_t *data, size_t len)
 			seq, len);
 	}
 	return 0;
+}
+
+static void requeue_work_handler(struct k_work *work)
+{
+	ARG_UNUSED(work);
+
+	uint8_t tmp[WUART_PKT_MAX - WUART_HDR_SIZE];
+
+	while (active_conn) {
+		size_t max_chunk = ble_uart_max_payload();
+
+		if (max_chunk == 0U || max_chunk > sizeof(tmp)) {
+			max_chunk = sizeof(tmp);
+		}
+
+		k_mutex_lock(&requeue_lock, K_FOREVER);
+		uint32_t n = ring_buf_peek(&unacked_requeue_rb, tmp, max_chunk);
+		k_mutex_unlock(&requeue_lock);
+
+		if (n == 0U) {
+			break;
+		}
+
+		int err = ble_uart_send_one(tmp, n);
+
+		if (err == 0) {
+			k_mutex_lock(&requeue_lock, K_FOREVER);
+			ring_buf_get(&unacked_requeue_rb, tmp, n);
+			k_mutex_unlock(&requeue_lock);
+			continue;
+		}
+
+		if (err == -ENOMEM || err == -EAGAIN || err == -ENOBUFS ||
+		    err == -ENOTCONN || err == -EACCES) {
+			k_work_reschedule(&requeue_work, K_MSEC(5));
+		}
+		break;
+	}
+}
+
+int ble_uart_send(const uint8_t *data, size_t len)
+{
+	if (!active_conn || !data || len == 0) {
+		return -ENOTCONN;
+	}
+	if (active_role == APP_BLE_ROLE_PERIPHERAL && !nus_notif_enabled) {
+		return -EACCES;
+	}
+	if (active_role == APP_BLE_ROLE_CENTRAL && (!central_ready || nus_rx_handle == 0)) {
+		return -ENOTCONN;
+	}
+
+	k_mutex_lock(&requeue_lock, K_FOREVER);
+	bool has_requeue = !ring_buf_is_empty(&unacked_requeue_rb);
+	k_mutex_unlock(&requeue_lock);
+
+	if (has_requeue) {
+		k_work_reschedule(&requeue_work, K_NO_WAIT);
+		return -EAGAIN;
+	}
+
+	return ble_uart_send_one(data, len);
 }
 
 void ble_uart_start_pairing(void)

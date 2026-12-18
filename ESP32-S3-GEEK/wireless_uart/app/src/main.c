@@ -120,6 +120,8 @@ int main(void)
 	uint32_t prev_retx_pkts = 0;
 	int32_t ema_drop_q8 = 0;
 	int32_t ema_retry_q8 = 0;
+	int32_t fast_drop_q8 = 0;
+	int32_t fast_retry_q8 = 0;
 	uint32_t tick = 0;
 	int err;
 
@@ -208,14 +210,23 @@ int main(void)
 			inst_retry_q8 = (int32_t)((pct > 100U ? 100U : pct) << 8);
 		}
 
+		int32_t fast_win_s = (win_s < 8) ? win_s : 8;
+
 		ema_drop_q8 = step_ema_q8(ema_drop_q8, inst_drop_q8, win_s);
 		ema_retry_q8 = step_ema_q8(ema_retry_q8, inst_retry_q8, win_s);
+		fast_drop_q8 = step_ema_q8(fast_drop_q8, inst_drop_q8, fast_win_s);
+		fast_retry_q8 = step_ema_q8(fast_retry_q8, inst_retry_q8, fast_win_s);
 
 		uint8_t drop_pct = (uint8_t)((ema_drop_q8 + 128) >> 8);
 		uint8_t retry_pct = (uint8_t)((ema_retry_q8 + 128) >> 8);
-		uint8_t loss_pct = (drop_pct > retry_pct) ? drop_pct : retry_pct;
+		uint8_t slow_loss_pct = (drop_pct > retry_pct) ? drop_pct : retry_pct;
+		uint8_t fast_drop_pct = (uint8_t)((fast_drop_q8 + 128) >> 8);
+		uint8_t fast_retry_pct = (uint8_t)((fast_retry_q8 + 128) >> 8);
+		uint8_t fast_loss_pct = (fast_drop_pct > fast_retry_pct)
+						? fast_drop_pct
+						: fast_retry_pct;
 
-		ble_uart_adapt_step(loss_pct);
+		ble_uart_adapt_step(fast_loss_pct, slow_loss_pct);
 
 		uint8_t buf_pct = ustats.rx_buf_pct;
 
