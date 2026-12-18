@@ -1,4 +1,5 @@
 #include "ble_uart.h"
+#include "uart_bridge.h"
 
 #include <string.h>
 #include <zephyr/bluetooth/bluetooth.h>
@@ -397,6 +398,10 @@ static void handle_ble_rx_frame(const uint8_t *raw, size_t raw_len)
 
 	k_mutex_lock(&arq_lock, K_FOREVER);
 	if (seq == rx_expected_seq) {
+		if (payload_len > 0U && uart_bridge_tx_space() < payload_len) {
+			k_mutex_unlock(&arq_lock);
+			return;
+		}
 		deliver = true;
 		rx_expected_seq++;
 		rx_has_ack = true;

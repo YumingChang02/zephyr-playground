@@ -408,3 +408,20 @@ void uart_bridge_get_stats(struct uart_bridge_stats *out)
 	out->rx_buf_pct = (uint8_t)(((uint64_t)rx_max * 100ULL) / rx_cap);
 	out->tx_buf_pct = (uint8_t)(((uint64_t)tx_max * 100ULL) / tx_cap);
 }
+
+size_t uart_bridge_tx_space(void)
+{
+	if (psram_tx_active) {
+		k_mutex_lock(&psram_tx_lock, K_FOREVER);
+		uint32_t space = ring_buf_space_get(&psram_tx_rb);
+
+		k_mutex_unlock(&psram_tx_lock);
+		return (size_t)space;
+	}
+
+	k_spinlock_key_t key = k_spin_lock(&stats_lock);
+	uint32_t space = ring_buf_space_get(&uart_tx_rb);
+
+	k_spin_unlock(&stats_lock, key);
+	return (size_t)space;
+}

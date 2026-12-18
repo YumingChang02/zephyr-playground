@@ -43,4 +43,9 @@ size_t uart_bridge_write(const uint8_t *data, size_t len);
  */
 void uart_bridge_get_stats(struct uart_bridge_stats *out);
 
+/**
+ * @brief Return available free space (bytes) in the hardware UART0 TX queue.
+ */
+size_t uart_bridge_tx_space(void);
+
 #endif /* UART_BRIDGE_H_ */

@@ -217,9 +217,7 @@ int main(void)
 
 		ble_uart_adapt_step(loss_pct);
 
-		uint8_t buf_pct = (ustats.rx_buf_pct > ustats.tx_buf_pct)
-					  ? ustats.rx_buf_pct
-					  : ustats.tx_buf_pct;
+		uint8_t buf_pct = ustats.rx_buf_pct;
 
 		struct lcd_ui_state ui_state = {
 			.role = ble.role,
