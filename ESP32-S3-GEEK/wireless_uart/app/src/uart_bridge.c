@@ -31,6 +31,10 @@ static struct ring_buf psram_tx_rb;
 static bool psram_rx_active;
 static bool psram_tx_active;
 static uint32_t psram_rb_cap;
+#ifdef CONFIG_ESP_SPIRAM
+static uint8_t psram_rx_buf[CONFIG_APP_UART_PSRAM_RB_SIZE]
+	__attribute__((section(".ext_ram.bss")));
+#endif
 
 static K_MUTEX_DEFINE(psram_rx_lock);
 static K_MUTEX_DEFINE(psram_tx_lock);
@@ -227,34 +231,17 @@ static void uart_isr(const struct device *dev, void *user_data)
 static void init_psram_queues(void)
 {
 #ifdef CONFIG_ESP_SPIRAM
-	static const uint32_t try_sizes[] = {
-		CONFIG_APP_UART_PSRAM_RB_SIZE,
-		786432U,
-		524288U,
-		262144U,
-	};
-	uint32_t cap = 0;
-	uint8_t *rx_mem = NULL;
+	uint32_t cap = sizeof(psram_rx_buf);
 
-	for (size_t i = 0; i < ARRAY_SIZE(try_sizes); i++) {
-		rx_mem = shared_multi_heap_alloc(SMH_REG_ATTR_EXTERNAL, try_sizes[i]);
-		if (rx_mem) {
-			cap = try_sizes[i];
-			break;
-		}
-	}
-
-	if (rx_mem) {
-		ring_buf_init(&psram_rx_rb, cap, rx_mem);
-		psram_rx_active = (ring_buf_space_get(&psram_rx_rb) >= cap / 2U);
-	}
+	ring_buf_init(&psram_rx_rb, cap, psram_rx_buf);
+	psram_rx_active = (ring_buf_space_get(&psram_rx_rb) >= cap / 2U);
 
 	if (psram_rx_active) {
 		psram_rb_cap = cap;
 		LOG_INF("UART0 PSRAM RX queue: %u B (TX using %u B SRAM)",
 			cap, UART_RB_SIZE);
 	} else {
-		LOG_WRN("PSRAM RX alloc failed; using %u B SRAM queues", UART_RB_SIZE);
+		LOG_WRN("PSRAM RX init failed; using %u B SRAM queues", UART_RB_SIZE);
 	}
 #endif
 }
