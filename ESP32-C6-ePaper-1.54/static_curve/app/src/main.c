@@ -930,6 +930,7 @@ static void enter_deep_sleep(void)
 	LOG_INF("Entering Deep Sleep now. Press PWR button to wake up.");
 	k_msleep(100);
 
+	epd_battery_power_off();
 	sys_poweroff();
 }
 

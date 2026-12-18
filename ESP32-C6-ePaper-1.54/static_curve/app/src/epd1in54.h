@@ -15,5 +15,6 @@ void epd_draw_pixel(int x, int y, bool colored);
 void epd_display_frame(void);
 void epd_deep_sleep(void);
 void epd_power_off(void);
+void epd_battery_power_off(void);
 
 #endif /* EPD_1IN54_H_ */

@@ -221,4 +221,28 @@ void epd_power_off(void)
 	if (tca_dev && device_is_ready(tca_dev)) {
 		gpio_pin_set_raw(tca_dev, 0, 0); // EXIO0 Low
 	}
+
+	/* Disconnect EPD and SPI2 GPIOs to prevent back-powering leakage */
+	if (device_is_ready(gpio0_dev)) {
+		static const gpio_pin_t epd_pins[] = {
+			EPD_CS_PIN,
+			EPD_DC_PIN,
+			EPD_RST_PIN,
+			EPD_BUSY_PIN,
+			4, /* SPIM2 MISO */
+			5, /* SPIM2 MOSI */
+			6, /* SPIM2 SCLK */
+		};
+
+		for (size_t i = 0; i < sizeof(epd_pins) / sizeof(epd_pins[0]); i++) {
+			gpio_pin_configure(gpio0_dev, epd_pins[i], GPIO_DISCONNECTED);
+		}
+	}
+}
+
+void epd_battery_power_off(void)
+{
+	if (tca_dev && device_is_ready(tca_dev)) {
+		gpio_pin_set_raw(tca_dev, 5, 0); /* EXIO5: Release BAT_CTRL latch */
+	}
 }
