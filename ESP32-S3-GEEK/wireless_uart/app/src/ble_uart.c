@@ -20,9 +20,11 @@ LOG_MODULE_REGISTER(ble_uart, LOG_LEVEL_INF);
 #define WUART_PKT_MAGIC 0xA5U
 #define WUART_PKT_DATA 0x01U
 #define WUART_PKT_ACK 0x02U
-#define WUART_HDR_SIZE 6U
-#define WUART_TX_WIN_MAX 8U
-#define WUART_TX_WIN_DEFAULT 4U
+#define WUART_FLAG_ACK 0x80U
+#define WUART_HDR_SIZE 8U
+#define WUART_TX_WIN_MAX 12U
+#define WUART_TX_WIN_DEFAULT 8U
+#define WUART_ACK_DELAY_MS 4U
 #define WUART_PKT_MAX 240U
 #define WUART_RETX_CI_MULT 4U
 #define WUART_RETX_MIN_MS 120U
@@ -56,6 +58,9 @@ static uint8_t tx_win_limit = WUART_TX_WIN_DEFAULT;
 static uint16_t tx_seq;
 static uint16_t rx_expected_seq;
 static bool rx_has_ack;
+static bool ack_pending;
+static uint16_t ack_pending_seq;
+static uint8_t ack_unacked_cnt;
 static uint32_t tx_pkt_total;
 static uint32_t tx_retx_total;
 static uint16_t conn_interval_ms = 15U;
@@ -64,6 +69,7 @@ static uint8_t adapt_retry_hi = 15U;
 static uint8_t adapt_retry_lo = 2U;
 static int64_t last_adapt_ms;
 static struct k_work_delayable retx_work;
+static struct k_work_delayable ack_work;
 static enum app_ble_role active_role;
 static struct bt_conn *active_conn;
 
@@ -230,12 +236,14 @@ static int ble_raw_send(const uint8_t *data, size_t len)
 					      data, (uint16_t)len, false);
 }
 
-static uint16_t wuart_crc16(uint8_t type, uint16_t seq, const uint8_t *payload, size_t len)
+static uint16_t wuart_crc16(uint8_t type, uint16_t seq, uint16_t ack_seq,
+			    const uint8_t *payload, size_t len)
 {
-	uint8_t hdr_tail[3];
+	uint8_t hdr_tail[5];
 
 	hdr_tail[0] = type;
 	sys_put_le16(seq, &hdr_tail[1]);
+	sys_put_le16(ack_seq, &hdr_tail[3]);
 
 	uint16_t crc = crc16_ccitt(0xFFFFU, hdr_tail, sizeof(hdr_tail));
 
@@ -246,14 +254,15 @@ static uint16_t wuart_crc16(uint8_t type, uint16_t seq, const uint8_t *payload, 
 }
 
 static size_t wuart_build_pkt(uint8_t *out, uint8_t type, uint16_t seq,
-			      const uint8_t *payload, size_t len)
+			      uint16_t ack_seq, const uint8_t *payload, size_t len)
 {
-	uint16_t crc = wuart_crc16(type, seq, payload, len);
+	uint16_t crc = wuart_crc16(type, seq, ack_seq, payload, len);
 
 	out[0] = WUART_PKT_MAGIC;
 	out[1] = type;
 	sys_put_le16(seq, &out[2]);
-	sys_put_le16(crc, &out[4]);
+	sys_put_le16(ack_seq, &out[4]);
+	sys_put_le16(crc, &out[6]);
 	if (payload && len > 0) {
 		memcpy(&out[WUART_HDR_SIZE], payload, len);
 	}
@@ -264,11 +273,36 @@ static void send_ack_pkt(uint16_t seq)
 {
 	uint8_t ack[WUART_HDR_SIZE];
 
-	wuart_build_pkt(ack, WUART_PKT_ACK, seq, NULL, 0);
+	wuart_build_pkt(ack, WUART_PKT_ACK, seq, seq, NULL, 0);
 	int err = ble_raw_send(ack, sizeof(ack));
 
 	if (err && err != -ENOMEM && err != -EAGAIN && err != -ENOTCONN && err != -EACCES) {
 		LOG_WRN("ACK(seq=%u) send failed: %d", seq, err);
+	}
+}
+
+static void ack_work_handler(struct k_work *work)
+{
+	ARG_UNUSED(work);
+
+	bool send_now = false;
+	uint16_t seq = 0;
+
+	if (!active_conn) {
+		return;
+	}
+
+	k_mutex_lock(&arq_lock, K_FOREVER);
+	if (ack_pending) {
+		send_now = true;
+		seq = ack_pending_seq;
+		ack_pending = false;
+		ack_unacked_cnt = 0;
+	}
+	k_mutex_unlock(&arq_lock);
+
+	if (send_now) {
+		send_ack_pkt(seq);
 	}
 }
 
@@ -282,10 +316,14 @@ static void arq_reset(void)
 	tx_seq = 0;
 	rx_expected_seq = 0;
 	rx_has_ack = false;
+	ack_pending = false;
+	ack_pending_seq = 0;
+	ack_unacked_cnt = 0;
 	tx_pkt_total = 0;
 	tx_retx_total = 0;
 	k_mutex_unlock(&arq_lock);
 	k_work_cancel_delayable(&retx_work);
+	k_work_cancel_delayable(&ack_work);
 }
 
 static void retx_work_handler(struct k_work *work)
@@ -354,10 +392,11 @@ static void handle_ble_rx_frame(const uint8_t *raw, size_t raw_len)
 
 	uint8_t type = raw[1];
 	uint16_t seq = sys_get_le16(&raw[2]);
-	uint16_t rx_crc = sys_get_le16(&raw[4]);
+	uint16_t pkt_ack_seq = sys_get_le16(&raw[4]);
+	uint16_t rx_crc = sys_get_le16(&raw[6]);
 	const uint8_t *payload = raw + WUART_HDR_SIZE;
 	size_t payload_len = raw_len - WUART_HDR_SIZE;
-	uint16_t calc_crc = wuart_crc16(type, seq, payload, payload_len);
+	uint16_t calc_crc = wuart_crc16(type, seq, pkt_ack_seq, payload, payload_len);
 
 	if (rx_crc != calc_crc) {
 		LOG_WRN("BLE CRC mismatch (seq=%u, rx=0x%04x, calc=0x%04x)",
@@ -365,12 +404,15 @@ static void handle_ble_rx_frame(const uint8_t *raw, size_t raw_len)
 		return;
 	}
 
-	if (type == WUART_PKT_ACK) {
+	uint8_t base_type = type & ~WUART_FLAG_ACK;
+
+	if (base_type == WUART_PKT_ACK || (type & WUART_FLAG_ACK)) {
+		uint16_t acked = (base_type == WUART_PKT_ACK) ? seq : pkt_ack_seq;
 		bool more_pending = false;
 
 		k_mutex_lock(&arq_lock, K_FOREVER);
 		while (tx_win[tx_head].active &&
-		       (int16_t)(seq - tx_win[tx_head].seq) >= 0) {
+		       (int16_t)(acked - tx_win[tx_head].seq) >= 0) {
 			tx_win[tx_head].active = false;
 			tx_head = (tx_head + 1U) % WUART_TX_WIN_MAX;
 			if (tx_inflight > 0U) {
@@ -385,15 +427,18 @@ static void handle_ble_rx_frame(const uint8_t *raw, size_t raw_len)
 		} else {
 			k_work_cancel_delayable(&retx_work);
 		}
-		return;
+		if (base_type == WUART_PKT_ACK) {
+			return;
+		}
 	}
 
-	if (type != WUART_PKT_DATA) {
+	if (base_type != WUART_PKT_DATA) {
 		return;
 	}
 
 	bool deliver = false;
-	bool send_ack = false;
+	bool send_ack_now = false;
+	bool schedule_ack = false;
 	uint16_t ack_seq = 0;
 
 	k_mutex_lock(&arq_lock, K_FOREVER);
@@ -405,19 +450,33 @@ static void handle_ble_rx_frame(const uint8_t *raw, size_t raw_len)
 		deliver = true;
 		rx_expected_seq++;
 		rx_has_ack = true;
-		ack_seq = seq;
-		send_ack = true;
+		ack_pending = true;
+		ack_pending_seq = seq;
+		ack_unacked_cnt++;
+		if (ack_unacked_cnt >= (tx_win_limit / 2U)) {
+			ack_seq = ack_pending_seq;
+			ack_pending = false;
+			ack_unacked_cnt = 0;
+			send_ack_now = true;
+		} else {
+			schedule_ack = true;
+		}
 	} else if (rx_has_ack) {
 		ack_seq = (uint16_t)(rx_expected_seq - 1U);
-		send_ack = true;
+		ack_pending = false;
+		ack_unacked_cnt = 0;
+		send_ack_now = true;
 	}
 	k_mutex_unlock(&arq_lock);
 
 	if (deliver && app_rx_cb && payload_len > 0) {
 		app_rx_cb(payload, payload_len);
 	}
-	if (send_ack) {
+	if (send_ack_now) {
+		k_work_cancel_delayable(&ack_work);
 		send_ack_pkt(ack_seq);
+	} else if (schedule_ack) {
+		k_work_schedule(&ack_work, K_MSEC(WUART_ACK_DELAY_MS));
 	}
 }
 
@@ -839,6 +898,7 @@ int ble_uart_init(enum app_ble_role role, const char *device_name, ble_uart_rx_c
 	k_work_init(&restart_role_work, restart_role_handler);
 	k_work_init_delayable(&pairing_timeout_work, pairing_timeout_handler);
 	k_work_init_delayable(&retx_work, retx_work_handler);
+	k_work_init_delayable(&ack_work, ack_work_handler);
 
 	if (active_role == APP_BLE_ROLE_PERIPHERAL) {
 		err = bt_nus_cb_register(&nus_callbacks, NULL);
@@ -913,11 +973,35 @@ int ble_uart_send(const uint8_t *data, size_t len)
 		return -EAGAIN;
 	}
 	seq = tx_seq;
-	pkt_len = wuart_build_pkt(pkt, WUART_PKT_DATA, seq, data, len);
+	uint8_t pkt_type = WUART_PKT_DATA;
+	uint16_t piggy_ack = 0;
+	bool piggybacked = false;
+
+	if (ack_pending) {
+		pkt_type |= WUART_FLAG_ACK;
+		piggy_ack = ack_pending_seq;
+		ack_pending = false;
+		ack_unacked_cnt = 0;
+		piggybacked = true;
+	}
+	pkt_len = wuart_build_pkt(pkt, pkt_type, seq, piggy_ack, data, len);
 	k_mutex_unlock(&arq_lock);
+
+	if (piggybacked) {
+		k_work_cancel_delayable(&ack_work);
+	}
 
 	err = ble_raw_send(pkt, pkt_len);
 	if (err) {
+		if (piggybacked) {
+			k_mutex_lock(&arq_lock, K_FOREVER);
+			if (!ack_pending) {
+				ack_pending = true;
+				ack_pending_seq = piggy_ack;
+			}
+			k_mutex_unlock(&arq_lock);
+			k_work_schedule(&ack_work, K_MSEC(WUART_ACK_DELAY_MS));
+		}
 		if (app_config_traffic_log_enabled() || (err != -ENOMEM && err != -EAGAIN)) {
 			LOG_INF("BLE TX (%s): %zu B (err=%d)",
 				active_role == APP_BLE_ROLE_PERIPHERAL ? "Periph->Central" : "Central->Periph",
