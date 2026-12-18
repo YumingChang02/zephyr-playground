@@ -271,7 +271,7 @@ int uart_bridge_init(uint32_t baudrate, uart_bridge_rx_cb_t rx_cb)
 	k_work_queue_init(&uart_wq);
 	k_work_queue_start(&uart_wq, uart_wq_stack, K_THREAD_STACK_SIZEOF(uart_wq_stack),
 			   K_PRIO_COOP(7), NULL);
-	k_thread_name_set(&uart_wq.thread, "uart_drain");
+	k_thread_name_set(k_work_queue_thread_get(&uart_wq), "uart_drain");
 	k_work_init_delayable(&rx_flush_work, rx_flush_handler);
 	k_work_init(&tx_refill_work, tx_refill_handler);
 	init_psram_queues();
