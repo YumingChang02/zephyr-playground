@@ -16,10 +16,16 @@ config APP_UART_BAUDRATE
 	  Baud rate for hardware UART0 (GPIO 43 TX / GPIO 44 RX).
 
 config APP_UART_RB_SIZE
-	int "Hardware UART0 RX/TX ring buffer size (bytes each)"
+	int "Hardware UART0 ISR SRAM ring buffer size (bytes each)"
 	default 8192
 	help
-	  Size in bytes of each ring buffer (RX and TX) for UART0.
+	  Size in bytes of each internal SRAM ring buffer (RX and TX) for UART0 ISR.
+
+config APP_UART_PSRAM_RB_SIZE
+	int "Hardware UART0 PSRAM deep queue size (bytes each)"
+	default 262144
+	help
+	  Size in bytes of each PSRAM ring buffer (RX and TX) when CONFIG_ESP_SPIRAM=y.
 
 config APP_BLE_PAIRING_TIMEOUT_SEC
 	int "BLE pairing window duration (seconds)"

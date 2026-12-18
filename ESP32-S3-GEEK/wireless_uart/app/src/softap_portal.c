@@ -455,7 +455,7 @@ static void http_server_task(void *p1, void *p2, void *p3)
 	}
 }
 
-K_THREAD_DEFINE(portal_http_thread, 6144, http_server_task, NULL, NULL, NULL, 7, 0, 0);
+K_THREAD_DEFINE(portal_http_thread, 4096, http_server_task, NULL, NULL, NULL, 7, 0, 0);
 
 int softap_portal_init(void)
 {

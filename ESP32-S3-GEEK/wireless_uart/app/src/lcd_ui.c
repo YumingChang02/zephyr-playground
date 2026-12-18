@@ -315,14 +315,12 @@ void lcd_ui_update(const struct lcd_ui_state *state)
 		strip_draw_text(y0, err_x, y_buf_txt, err_line,
 				(dpct > 0U) ? red : ((rpct > 0U) ? amber : muted), meta_scale);
 
-		/* Bar 1: Buffer usage (0..100%) */
 		strip_fill_rect(y0, bar_x, y_bar, bar_w, bar_h, line_c);
 		strip_fill_rect(y0, bar_x + 1, y_bar + 1, bar_w - 2, bar_h - 2, bar_bg);
 		if (fill_w > 0) {
 			strip_fill_rect(y0, bar_x + 1, y_bar + 1, fill_w, bar_h - 2, bar_col);
 		}
 
-		/* Bar 2: Center-zero split bar (Left = Drop % in red, Right = Retry % in amber) */
 		strip_fill_rect(y0, bar_x, y_bar2, bar_w, bar_h, line_c);
 		strip_fill_rect(y0, bar_x + 1, y_bar2 + 1, bar_w - 2, bar_h - 2, bar_bg);
 		if (drop_w > 0) {
