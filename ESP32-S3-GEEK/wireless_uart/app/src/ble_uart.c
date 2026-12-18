@@ -29,6 +29,7 @@ LOG_MODULE_REGISTER(ble_uart, LOG_LEVEL_INF);
 #define WUART_TX_WIN_MAX 12U
 #define WUART_TX_WIN_DEFAULT 12U
 #define WUART_ACK_DELAY_MS 2U
+#define WUART_FEC_FLUSH_MS 20U
 #define WUART_PKT_MAX 244U
 #define WUART_RETX_CI_MULT 4U
 #define WUART_RETX_MIN_MS 120U
@@ -97,8 +98,10 @@ static uint8_t fec_tx_buf[WUART_PKT_MAX - WUART_HDR_SIZE];
 static uint8_t adapt_retry_hi = 15U;
 static uint8_t adapt_retry_lo = 2U;
 static int64_t last_adapt_ms;
+static uint32_t last_adapt_retx;
 static struct k_work_delayable retx_work;
 static struct k_work_delayable ack_work;
+static struct k_work_delayable fec_flush_work;
 static enum app_ble_role active_role;
 static struct bt_conn *active_conn;
 
@@ -125,6 +128,7 @@ void ble_uart_adapt_step(uint8_t ema_loss_pct)
 
 	k_mutex_lock(&arq_lock, K_FOREVER);
 	uint32_t pkts = tx_pkt_total;
+	uint32_t retx = tx_retx_total;
 	uint8_t hi = adapt_retry_hi;
 	uint8_t lo = adapt_retry_lo;
 	uint8_t cur_pkt = pkt_tier;
@@ -139,22 +143,25 @@ void ble_uart_adapt_step(uint8_t ema_loss_pct)
 	uint8_t next_fec = cur_fec;
 
 	if (ema_loss_pct >= hi) {
-		if (now - last_adapt_ms < WUART_ADAPT_DOWN_COOLDOWN_MS) {
+		if (retx <= last_adapt_retx ||
+		    now - last_adapt_ms < WUART_ADAPT_DOWN_COOLDOWN_MS) {
 			return;
 		}
 		if (cur_fec < ARRAY_SIZE(fec_tiers) - 1U) {
 			next_fec = cur_fec + 1U;
 		} else if (cur_pkt < ARRAY_SIZE(pkt_size_tiers) - 1U) {
 			next_pkt = cur_pkt + 1U;
+			next_fec = 1U; /* Keep light FEC (N=10) when stepping down packet size */
 		}
 	} else if (ema_loss_pct <= lo) {
 		if (now - last_adapt_ms < WUART_ADAPT_UP_COOLDOWN_MS) {
 			return;
 		}
-		if (cur_pkt > 0U) {
-			next_pkt = cur_pkt - 1U;
-		} else if (cur_fec > 0U) {
+		if (cur_fec > 0U) {
 			next_fec = cur_fec - 1U;
+		} else if (cur_pkt > 0U) {
+			next_pkt = cur_pkt - 1U;
+			next_fec = 2U; /* Start larger packet size with FEC N=6 */
 		}
 	}
 
@@ -164,6 +171,7 @@ void ble_uart_adapt_step(uint8_t ema_loss_pct)
 		k_mutex_unlock(&arq_lock);
 
 		last_adapt_ms = now;
+		last_adapt_retx = retx;
 		LOG_INF("BLE FEC %s -> N=%u (loss=%u%%)",
 			next_fec > cur_fec ? "enabled/tightened" : "relaxed",
 			fec_tiers[next_fec], ema_loss_pct);
@@ -175,6 +183,7 @@ void ble_uart_adapt_step(uint8_t ema_loss_pct)
 		k_mutex_unlock(&arq_lock);
 
 		last_adapt_ms = now;
+		last_adapt_retx = retx;
 		LOG_INF("BLE pkt size %s -> tier %u (%u B, loss=%u%%)",
 			next_pkt > cur_pkt ? "decreased" : "increased",
 			next_pkt, pkt_size_tiers[next_pkt], ema_loss_pct);
@@ -391,9 +400,88 @@ static void arq_reset(void)
 	fec_tx_xor_len = 0;
 	tx_pkt_total = 0;
 	tx_retx_total = 0;
+	last_adapt_retx = 0;
 	k_mutex_unlock(&arq_lock);
 	k_work_cancel_delayable(&retx_work);
 	k_work_cancel_delayable(&ack_work);
+	k_work_cancel_delayable(&fec_flush_work);
+}
+
+static bool fec_prepare_pkt_locked(uint8_t *fec_pkt, size_t *fec_pkt_len,
+				   bool *fec_piggy, uint16_t *fec_piggy_ack)
+{
+	if (fec_tx_cnt < 2U ||
+	    (WUART_HDR_SIZE + WUART_FEC_META_SIZE + fec_tx_max_len) > WUART_PKT_MAX) {
+		return false;
+	}
+
+	uint8_t fec_payload[WUART_FEC_META_SIZE + (WUART_PKT_MAX - WUART_HDR_SIZE)];
+	uint8_t ftype = WUART_PKT_FEC;
+
+	fec_payload[0] = fec_tx_cnt;
+	sys_put_le16(fec_tx_xor_len, &fec_payload[1]);
+	memcpy(&fec_payload[WUART_FEC_META_SIZE], fec_tx_buf, fec_tx_max_len);
+
+	*fec_piggy = false;
+	*fec_piggy_ack = 0;
+	if (ack_pending) {
+		ftype |= WUART_FLAG_ACK;
+		*fec_piggy_ack = ack_pending_seq;
+		ack_pending = false;
+		ack_unacked_cnt = 0;
+		*fec_piggy = true;
+	}
+
+	*fec_pkt_len = wuart_build_pkt(fec_pkt, ftype, fec_tx_base_seq,
+				       *fec_piggy_ack, fec_payload,
+				       WUART_FEC_META_SIZE + fec_tx_max_len);
+	fec_tx_cnt = 0;
+	fec_tx_n = 0;
+	return true;
+}
+
+static void fec_send_pkt(const uint8_t *fec_pkt, size_t fec_pkt_len,
+			 bool fec_piggy, uint16_t fec_piggy_ack)
+{
+	if (fec_piggy) {
+		k_work_cancel_delayable(&ack_work);
+	}
+
+	int ferr = ble_raw_send(fec_pkt, fec_pkt_len);
+
+	if ((ferr == -ENOMEM || ferr == -EAGAIN) && fec_piggy) {
+		k_mutex_lock(&arq_lock, K_FOREVER);
+		if (!ack_pending) {
+			ack_pending = true;
+			ack_pending_seq = fec_piggy_ack;
+		}
+		k_mutex_unlock(&arq_lock);
+		k_work_schedule(&ack_work, K_MSEC(WUART_ACK_DELAY_MS));
+	}
+}
+
+static void fec_flush_work_handler(struct k_work *work)
+{
+	ARG_UNUSED(work);
+
+	uint8_t fec_pkt[WUART_PKT_MAX];
+	size_t fec_pkt_len = 0;
+	bool fec_piggy = false;
+	uint16_t fec_piggy_ack = 0;
+	bool send_fec = false;
+
+	if (!active_conn) {
+		return;
+	}
+
+	k_mutex_lock(&arq_lock, K_FOREVER);
+	send_fec = fec_prepare_pkt_locked(fec_pkt, &fec_pkt_len,
+					  &fec_piggy, &fec_piggy_ack);
+	k_mutex_unlock(&arq_lock);
+
+	if (send_fec) {
+		fec_send_pkt(fec_pkt, fec_pkt_len, fec_piggy, fec_piggy_ack);
+	}
 }
 
 static void retx_work_handler(struct k_work *work)
@@ -1132,6 +1220,7 @@ int ble_uart_init(enum app_ble_role role, const char *device_name, ble_uart_rx_c
 	k_work_init_delayable(&pairing_timeout_work, pairing_timeout_handler);
 	k_work_init_delayable(&retx_work, retx_work_handler);
 	k_work_init_delayable(&ack_work, ack_work_handler);
+	k_work_init_delayable(&fec_flush_work, fec_flush_work_handler);
 
 	if (active_role == APP_BLE_ROLE_PERIPHERAL) {
 		err = bt_nus_cb_register(&nus_callbacks, NULL);
@@ -1244,6 +1333,7 @@ int ble_uart_send(const uint8_t *data, size_t len)
 	}
 
 	bool send_fec = false;
+	bool schedule_fec_flush = false;
 	uint8_t fec_pkt[WUART_PKT_MAX];
 	size_t fec_pkt_len = 0;
 	bool fec_piggy = false;
@@ -1279,48 +1369,21 @@ int ble_uart_send(const uint8_t *data, size_t len)
 				fec_tx_max_len = (uint16_t)len;
 			}
 			fec_tx_cnt++;
-			if (fec_tx_cnt >= fec_tx_n &&
-			    (WUART_HDR_SIZE + WUART_FEC_META_SIZE + fec_tx_max_len) <= WUART_PKT_MAX) {
-				uint8_t fec_payload[WUART_FEC_META_SIZE + (WUART_PKT_MAX - WUART_HDR_SIZE)];
-				uint8_t ftype = WUART_PKT_FEC;
-
-				fec_payload[0] = fec_tx_n;
-				sys_put_le16(fec_tx_xor_len, &fec_payload[1]);
-				memcpy(&fec_payload[WUART_FEC_META_SIZE], fec_tx_buf, fec_tx_max_len);
-
-				if (ack_pending) {
-					ftype |= WUART_FLAG_ACK;
-					fec_piggy_ack = ack_pending_seq;
-					ack_pending = false;
-					ack_unacked_cnt = 0;
-					fec_piggy = true;
-				}
-				fec_pkt_len = wuart_build_pkt(fec_pkt, ftype, fec_tx_base_seq,
-							      fec_piggy_ack, fec_payload,
-							      WUART_FEC_META_SIZE + fec_tx_max_len);
-				send_fec = true;
-				fec_tx_cnt = 0;
-				fec_tx_n = 0;
+			if (fec_tx_cnt >= fec_tx_n) {
+				send_fec = fec_prepare_pkt_locked(fec_pkt, &fec_pkt_len,
+								  &fec_piggy, &fec_piggy_ack);
+			} else if (fec_tx_cnt >= 2U) {
+				schedule_fec_flush = true;
 			}
 		}
 	}
 	k_mutex_unlock(&arq_lock);
 
 	if (send_fec) {
-		if (fec_piggy) {
-			k_work_cancel_delayable(&ack_work);
-		}
-		int ferr = ble_raw_send(fec_pkt, fec_pkt_len);
-
-		if ((ferr == -ENOMEM || ferr == -EAGAIN) && fec_piggy) {
-			k_mutex_lock(&arq_lock, K_FOREVER);
-			if (!ack_pending) {
-				ack_pending = true;
-				ack_pending_seq = fec_piggy_ack;
-			}
-			k_mutex_unlock(&arq_lock);
-			k_work_schedule(&ack_work, K_MSEC(WUART_ACK_DELAY_MS));
-		}
+		k_work_cancel_delayable(&fec_flush_work);
+		fec_send_pkt(fec_pkt, fec_pkt_len, fec_piggy, fec_piggy_ack);
+	} else if (schedule_fec_flush) {
+		k_work_reschedule(&fec_flush_work, K_MSEC(WUART_FEC_FLUSH_MS));
 	}
 
 	k_work_reschedule(&retx_work, K_MSEC(get_retx_timeout_ms()));
