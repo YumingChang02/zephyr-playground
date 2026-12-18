@@ -23,13 +23,13 @@ LOG_MODULE_REGISTER(ble_uart, LOG_LEVEL_INF);
 #define WUART_FLAG_ACK 0x80U
 #define WUART_HDR_SIZE 8U
 #define WUART_TX_WIN_MAX 12U
-#define WUART_TX_WIN_DEFAULT 8U
-#define WUART_ACK_DELAY_MS 4U
+#define WUART_TX_WIN_DEFAULT 12U
+#define WUART_ACK_DELAY_MS 2U
 #define WUART_PKT_MAX 240U
 #define WUART_RETX_CI_MULT 4U
 #define WUART_RETX_MIN_MS 120U
 #define WUART_RETX_MAX_MS 400U
-#define WUART_MAX_RETRIES 6U
+#define WUART_MAX_RETRIES 10U
 #define WUART_ADAPT_COOLDOWN_MS 10000
 
 static const struct bt_le_conn_param fast_conn_param =
@@ -269,7 +269,7 @@ static size_t wuart_build_pkt(uint8_t *out, uint8_t type, uint16_t seq,
 	return WUART_HDR_SIZE + len;
 }
 
-static void send_ack_pkt(uint16_t seq)
+static int send_ack_pkt(uint16_t seq)
 {
 	uint8_t ack[WUART_HDR_SIZE];
 
@@ -279,6 +279,7 @@ static void send_ack_pkt(uint16_t seq)
 	if (err && err != -ENOMEM && err != -EAGAIN && err != -ENOTCONN && err != -EACCES) {
 		LOG_WRN("ACK(seq=%u) send failed: %d", seq, err);
 	}
+	return err;
 }
 
 static void ack_work_handler(struct k_work *work)
@@ -302,7 +303,17 @@ static void ack_work_handler(struct k_work *work)
 	k_mutex_unlock(&arq_lock);
 
 	if (send_now) {
-		send_ack_pkt(seq);
+		int err = send_ack_pkt(seq);
+
+		if (err == -ENOMEM || err == -EAGAIN) {
+			k_mutex_lock(&arq_lock, K_FOREVER);
+			if (!ack_pending) {
+				ack_pending = true;
+				ack_pending_seq = seq;
+			}
+			k_mutex_unlock(&arq_lock);
+			k_work_schedule(&ack_work, K_MSEC(2));
+		}
 	}
 }
 
@@ -362,19 +373,54 @@ static void retx_work_handler(struct k_work *work)
 		copy_seq = s->seq;
 		copy_len = s->len;
 		memcpy(copy_buf, s->buf, copy_len);
+		bool piggybacked = false;
+		uint16_t piggy_ack = 0;
+
+		if (ack_pending && copy_len >= WUART_HDR_SIZE) {
+			uint8_t pkt_type = copy_buf[1] | WUART_FLAG_ACK;
+
+			piggy_ack = ack_pending_seq;
+			ack_pending = false;
+			ack_unacked_cnt = 0;
+			piggybacked = true;
+			copy_buf[1] = pkt_type;
+			sys_put_le16(piggy_ack, &copy_buf[4]);
+			uint16_t crc = wuart_crc16(pkt_type, copy_seq, piggy_ack,
+						   copy_buf + WUART_HDR_SIZE,
+						   copy_len - WUART_HDR_SIZE);
+			sys_put_le16(crc, &copy_buf[6]);
+		}
 		has_pending = true;
 		k_mutex_unlock(&arq_lock);
+
+		if (piggybacked) {
+			k_work_cancel_delayable(&ack_work);
+		}
 
 		int err = ble_raw_send(copy_buf, copy_len);
 
 		if (err == -ENOMEM || err == -EAGAIN) {
+			if (piggybacked) {
+				k_mutex_lock(&arq_lock, K_FOREVER);
+				if (!ack_pending) {
+					ack_pending = true;
+					ack_pending_seq = piggy_ack;
+				}
+				k_mutex_unlock(&arq_lock);
+				k_work_schedule(&ack_work, K_MSEC(WUART_ACK_DELAY_MS));
+			}
 			break;
 		}
 		LOG_WRN("ARQ resend seq=%u (%u B, err=%d)", copy_seq, copy_len, err);
 	}
 
 	if (give_up) {
+		struct bt_conn *conn = active_conn;
+
 		arq_reset();
+		if (conn) {
+			bt_conn_disconnect(conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
+		}
 		return;
 	}
 
@@ -474,7 +520,17 @@ static void handle_ble_rx_frame(const uint8_t *raw, size_t raw_len)
 	}
 	if (send_ack_now) {
 		k_work_cancel_delayable(&ack_work);
-		send_ack_pkt(ack_seq);
+		int err = send_ack_pkt(ack_seq);
+
+		if (err == -ENOMEM || err == -EAGAIN) {
+			k_mutex_lock(&arq_lock, K_FOREVER);
+			if (!ack_pending) {
+				ack_pending = true;
+				ack_pending_seq = ack_seq;
+			}
+			k_mutex_unlock(&arq_lock);
+			k_work_schedule(&ack_work, K_MSEC(2));
+		}
 	} else if (schedule_ack) {
 		k_work_schedule(&ack_work, K_MSEC(WUART_ACK_DELAY_MS));
 	}
