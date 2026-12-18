@@ -228,25 +228,19 @@ static void init_psram_queues(void)
 {
 #ifdef CONFIG_ESP_SPIRAM
 	uint32_t cap = CONFIG_APP_UART_PSRAM_RB_SIZE;
-	uint8_t *rx_mem = shared_multi_heap_alloc(SMH_REG_ATTR_EXTERNAL, cap);
 	uint8_t *tx_mem = shared_multi_heap_alloc(SMH_REG_ATTR_EXTERNAL, cap);
 
-	if (rx_mem) {
-		ring_buf_init(&psram_rx_rb, cap, rx_mem);
-		psram_rx_active = (ring_buf_space_get(&psram_rx_rb) >= cap / 2U);
-	}
 	if (tx_mem) {
 		ring_buf_init(&psram_tx_rb, cap, tx_mem);
 		psram_tx_active = (ring_buf_space_get(&psram_tx_rb) >= cap / 2U);
 	}
 
-	if (psram_rx_active || psram_tx_active) {
+	if (psram_tx_active) {
 		psram_rb_cap = cap;
-		LOG_INF("UART0 PSRAM queues: RX=%u B (%s), TX=%u B (%s)",
-			cap, psram_rx_active ? "ok" : "fallback",
-			cap, psram_tx_active ? "ok" : "fallback");
+		LOG_INF("UART0 PSRAM TX queue: %u B (RX using %u B SRAM)",
+			cap, UART_RB_SIZE);
 	} else {
-		LOG_WRN("PSRAM alloc failed; using %u B SRAM queues", UART_RB_SIZE);
+		LOG_WRN("PSRAM TX alloc failed; using %u B SRAM queues", UART_RB_SIZE);
 	}
 #endif
 }
