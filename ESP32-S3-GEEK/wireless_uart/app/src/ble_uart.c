@@ -26,9 +26,9 @@ LOG_MODULE_REGISTER(ble_uart, LOG_LEVEL_INF);
 #define WUART_HDR_SIZE 8U
 #define WUART_FEC_META_SIZE 3U
 #define WUART_FEC_MAX_N 10U
-#define WUART_FEC_RX_SLOTS 12U
 #define WUART_TX_WIN_MAX 12U
 #define WUART_TX_WIN_DEFAULT 12U
+#define WUART_FEC_RX_SLOTS (WUART_TX_WIN_MAX + WUART_FEC_MAX_N + 2U)
 #define WUART_ACK_DELAY_MS 2U
 #define WUART_FEC_FLUSH_MS 20U
 #define WUART_PKT_MAX 244U
@@ -727,7 +727,7 @@ static void handle_ble_rx_frame(const uint8_t *raw, size_t raw_len)
 					memcpy(slot->data, payload, payload_len);
 				}
 			}
-		} else if (diff > 0 && diff < (int16_t)WUART_FEC_RX_SLOTS) {
+		} else if (diff > 0 && diff < (int16_t)WUART_TX_WIN_MAX) {
 			struct wuart_fec_rx_slot *slot =
 				&fec_rx_ring[seq % WUART_FEC_RX_SLOTS];
 
