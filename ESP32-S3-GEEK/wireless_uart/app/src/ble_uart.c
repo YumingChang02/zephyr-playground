@@ -584,6 +584,7 @@ static void retx_work_handler(struct k_work *work)
 			break;
 		}
 		LOG_WRN("ARQ resend seq=%u (%u B, err=%d)", copy_seq, copy_len, err);
+		break;
 	}
 
 	if (give_up) {
