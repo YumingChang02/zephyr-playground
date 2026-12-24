@@ -534,13 +534,14 @@ static void timer_alarm_callback(const struct device *counter_dev,
 /* ========================================================================= */
 /* Time Helper                                                               */
 /* ========================================================================= */
-static void get_formatted_time(char *iso_buf, size_t iso_len, char *date_buf, size_t date_len)
+/* Returns false while the clock is not set; the result is then uptime, not a date */
+static bool get_formatted_time(char *iso_buf, size_t iso_len, char *date_buf, size_t date_len)
 {
 	if (!ntp_synced) {
 		int64_t up_s = k_uptime_get() / 1000LL;
 		snprintf(iso_buf, iso_len, "UP+%llds", (long long)up_s);
 		snprintf(date_buf, date_len, "1970-01-01");
-		return;
+		return false;
 	}
 
 	time_t now_sec = (time_t)(get_unix_time_sec() + CONFIG_APP_TIMEZONE_OFFSET_SEC);
@@ -549,6 +550,7 @@ static void get_formatted_time(char *iso_buf, size_t iso_len, char *date_buf, si
 
 	strftime(iso_buf, iso_len, "%Y-%m-%dT%H:%M:%S", &t);
 	strftime(date_buf, date_len, "%Y-%m-%d", &t);
+	return true;
 }
 
 /* ========================================================================= */
@@ -1077,14 +1079,15 @@ static void sensor_aggregator_thread_fn(void *p1, void *p2, void *p3)
 			pkt.m[m].current_ma = readings[m].current_ma;
 			pkt.m[m].power_mw = readings[m].power_mw;
 		}
-		get_formatted_time(pkt.iso_time, sizeof(pkt.iso_time), pkt.date_str, sizeof(pkt.date_str));
+		bool clock_set = get_formatted_time(pkt.iso_time, sizeof(pkt.iso_time), pkt.date_str, sizeof(pkt.date_str));
 
 		k_spinlock_key_t tk = k_spin_lock(&telemetry_spinlock);
 		latest_telemetry = pkt;
 		has_telemetry = true;
 		k_spin_unlock(&telemetry_spinlock, tk);
 
-		if (sdcard_mounted && k_msgq_put(&sd_log_msgq, &pkt, K_NO_WAIT) != 0) {
+		/* Logs are filed by date, so nothing is logged until NTP has set the clock */
+		if (clock_set && sdcard_mounted && k_msgq_put(&sd_log_msgq, &pkt, K_NO_WAIT) != 0) {
 			atomic_inc(&sd_log_dropped);
 		}
 	}
@@ -1572,6 +1575,7 @@ static void sd_logging_thread_fn(void *p1, void *p2, void *p3)
 	for (int i = 0; i < 2 * NUM_MOTORS; i++) {
 		cal_load_sd(i);
 	}
+	printk("[Thread 4: SD Card] Logging starts once NTP has set the clock\n");
 
 	uint32_t unsynced_rows = 0;
 	char cur_date[16] = "";
@@ -1604,6 +1608,7 @@ static void sd_logging_thread_fn(void *p1, void *p2, void *p3)
 			snprintf(path, sizeof(path), "/SD:/tel_%s.csv", cur_date);
 			if (fs_open(&file, path, FS_O_CREATE | FS_O_WRITE | FS_O_APPEND) == 0) {
 				file_open = true;
+				printk("[Thread 4: SD Card] Logging to %s\n", path);
 				struct fs_dirent st;
 				if (fs_stat(path, &st) == 0 && st.size == 0) {
 					static const char hdr[] = "id,time,rpm1,pwm1,v1_mv,c1_ma,p1_mw,rpm2,pwm2,v2_mv,c2_ma,p2_mw\n";
@@ -2220,6 +2225,7 @@ static void dl_send_file(void)
 	buf_appendf(dl_buf, sizeof(dl_buf), &len, "HTTP/1.1 200 OK\r\nContent-Type: text/csv\r\n"
 	            "Content-Length: %u\r\nContent-Disposition: attachment; filename=\"%s\"\r\n"
 	            "Cache-Control: no-store\r\nConnection: close\r\n\r\n", (uint32_t)left, dl_name);
+	int64_t start_ms = k_uptime_get();
 	bool ok = dl_send(dl_buf, len);
 	while (ok && left > 0) {
 		ssize_t n = fs_read(&f, dl_buf, MIN(left, sizeof(dl_buf)));
@@ -2227,7 +2233,10 @@ static void dl_send_file(void)
 		if (ok) left -= (size_t)n;
 	}
 	fs_close(&f);
-	printk("[Thread 6: Download] %s: %s\n", dl_name, ok ? "done" : "FAILED");
+	uint32_t ms = (uint32_t)MAX(k_uptime_get() - start_ms, 1);
+	uint32_t sent = (uint32_t)(st.size - left);
+	printk("[Thread 6: Download] %s: %s, %u bytes in %u ms (%u kB/s)\n", dl_name,
+	       ok ? "done" : "FAILED", sent, ms, sent / ms);
 }
 
 static void download_thread_fn(void *p1, void *p2, void *p3)
@@ -2364,6 +2373,11 @@ static void wifi_http_thread_fn(void *p1, void *p2, void *p3)
 			if (cfd >= 0) {
 				/* Idle connections (e.g. browser preconnect) must not block the server */
 				set_socket_timeouts(cfd, 500, 2000);
+				/* Without this the last partial packet of each window waits for the
+				 * client's delayed ACK, which makes pages and downloads very slow
+				 */
+				int nodelay = 1;
+				zsock_setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
 				static char req[1024];
 				int r = zsock_recv(cfd, req, sizeof(req) - 1, 0);
 				if (r > 0) {

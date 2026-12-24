@@ -132,7 +132,9 @@ curl -OJ "http://<device-ip>/api/download?file=tel_2026-12-24.csv"
 ```
 
 One download runs at a time. Today's log can be downloaded while it is still recording; you get
-what was saved when the download started.
+what was saved when the download started. The serial log shows the speed of each download.
+
+Logging starts once NTP has set the clock, so without internet access nothing is logged.
 
 ### Serial output
 
