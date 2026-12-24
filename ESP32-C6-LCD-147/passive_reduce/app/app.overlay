@@ -106,6 +106,10 @@
 	status = "okay";
 };
 
+&wdt0 {
+	status = "okay";
+};
+
 &timer0 {
 	status = "okay";
 	counter0: counter {

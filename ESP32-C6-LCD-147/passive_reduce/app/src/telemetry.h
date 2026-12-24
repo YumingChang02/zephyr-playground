@@ -108,7 +108,6 @@ typedef struct {
 #define DEFAULT_CL_DN_THRESH_PCT    30
 #define DEFAULT_CL_CAL_RPM_SHIFT    0
 #define DEFAULT_CL_CAL_PWR_SHIFT    0
-#define DEFAULT_CL_RPM_DROP_PCT     3
 #define DEFAULT_CL_DEAD_DETECT_SEC  120
 #define DEFAULT_CL_STAGE_TOTAL_SEC  600
 #define DEFAULT_CL_CUTOFF_SEC       360
@@ -121,8 +120,7 @@ typedef struct {
 	int16_t  dn_thresh_pct;
 	int8_t   cal_rpm_shift_pct;
 	int8_t   cal_pwr_shift_pct;
-	uint8_t  rpm_drop_pct;
-	uint8_t  dead_detect_sec;
+	uint16_t dead_detect_sec;
 	uint16_t stage_total_sec;
 	uint16_t cutoff_sec;
 } closed_loop_ctrl_t;

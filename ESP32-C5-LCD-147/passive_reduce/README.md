@@ -36,13 +36,13 @@ A single-core multithreaded Zephyr RTOS application for the **Waveshare ESP32-C5
 | **PWM1** | Pin 5 | `GPIO 1` | Motor 1 PWM output (LEDC CH0, 25 kHz, Active-Low / inverted) |
 | **FG2** | Pin 4 | `GPIO 2` | Motor 2 tachometer input (`R2` 10 kΩ pull-up to `3V3`, falling-edge ISR) |
 | **PWM2** | Pin 3 | `GPIO 3` | Motor 2 PWM output (LEDC CH1, 25 kHz, Active-Low / inverted) |
-| **SDA** | Pin 15 | `GPIO 15` | `I2C0` Data (`R12` 3.3 kΩ pull-up to `3V3`) |
-| **SCL** | Pin 16 | `GPIO 27` | `I2C0` Clock (`R9` 3.3 kΩ pull-up to `3V3`) |
+| **SDA** | — | `GPIO 9` | `I2C0` Data (`R12` 3.3 kΩ pull-up to `3V3`) |
+| **SCL** | — | `GPIO 15` | `I2C0` Clock (`R9` 3.3 kΩ pull-up to `3V3`) |
 | **TX / RX** | Pins 10, 11 | `TX` / `RX` | Routed to 3-pin UART header `H1` (`PZ254V-11-03P`: 1=`GND`, 2=`TX`, 3=`RX`) |
-| **NC** | Pins 1, 2, 12–14, 17, 18 | `GPIO 5`, `GPIO 4`, `USB_P/N`, `GPIO 9`, `RST`, `BOOT` | Intentionally unconnected on carrier |
+| **NC** | Pins 1, 2, 12–14, 17, 18 | `GPIO 5`, `GPIO 4`, `USB_P/N`, `RST`, `BOOT` | Intentionally unconnected on carrier |
 
 ### Dual `INA260AIPW` Current / Voltage / Power Sensors
-Both sensors share `I2C0` (`SDA = GPIO 15`, `SCL = GPIO 27`, 400 kHz fast mode) with `VS = 3V3` and 100 nF decoupling (`C5`, `C4`), `VBUS` tied to `12V` (`IN+`), and `ALERT` unconnected:
+Both sensors share `I2C0` (`SDA = GPIO 9`, `SCL = GPIO 15`, 400 kHz fast mode) with `VS = 3V3` and 100 nF decoupling (`C5`, `C4`), `VBUS` tied to `12V` (`IN+`), and `ALERT` unconnected:
 
 | Channel | RefDes | `A1` (Pin 4) | `A0` (Pin 5) | I2C Addr | Shunt Path |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -59,7 +59,7 @@ Both sensors share `I2C0` (`SDA = GPIO 15`, `SCL = GPIO 27`, 400 kHz fast mode) 
 | **5** | `NC` | `NC` | Unconnected |
 
 > **Notes:**
-> - **ESP32-C5 vs ESP32-C6 Pinout:** The ESP32-C5-LCD-1.47 does **not** share the same pinout as the ESP32-C6-LCD-1.47 (e.g., LCD `DC`/`RST`/`BL` are on `GPIO 24`/`26`/`10` instead of `15`/`21`/`22`, and `I2C0` is on `GPIO 15`/`27` instead of `GPIO 23`/`20`).
+> - **ESP32-C5 vs ESP32-C6 Pinout:** The ESP32-C5-LCD-1.47 does **not** share the same pinout as the ESP32-C6-LCD-1.47 (e.g., LCD `DC`/`RST`/`BL` are on `GPIO 24`/`26`/`10` instead of `15`/`21`/`22`, and `I2C0` is on `GPIO 9`/`15` instead of `GPIO 23`/`20`).
 > - **3.3V Logic Only:** All ESP32-C5 GPIOs are 3.3V. `FG1`/`FG2` and `SDA`/`SCL` are pulled up to `3V3`, never `12V` or `5V`.
 
 ---
@@ -95,5 +95,12 @@ From `ESP32-C5-LCD-147/`:
 west flash -d passive_reduce/build
 
 # Over-the-air update (once device is on Wi-Fi)
-./ota.sh <device-ip> passive_reduce
+ESP32_IP=<device-ip> ./ota.sh passive_reduce
 ```
+
+After an OTA update the new image runs unconfirmed until it has served the dashboard for about
+10 seconds. If it is reset before that (crash, power loss, or no Wi-Fi), MCUboot restores the
+previous image on the next boot.
+
+A watchdog resets the board if the motor (2 s), sensor (10 s) or web server (30 s) thread stops
+responding, or if the whole system hangs. Motors stay off after a reset until started again.

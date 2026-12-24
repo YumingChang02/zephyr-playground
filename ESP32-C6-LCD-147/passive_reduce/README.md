@@ -95,5 +95,12 @@ From `ESP32-C6-LCD-147/`:
 west flash -d passive_reduce/build
 
 # Over-the-air update (once device is on Wi-Fi)
-./ota.sh <device-ip> passive_reduce
+ESP32_IP=<device-ip> ./ota.sh passive_reduce
 ```
+
+After an OTA update the new image runs unconfirmed until it has served the dashboard for about
+10 seconds. If it is reset before that (crash, power loss, or no Wi-Fi), MCUboot restores the
+previous image on the next boot.
+
+A watchdog resets the board if the motor (2 s), sensor (10 s) or web server (30 s) thread stops
+responding, or if the whole system hangs. Motors stay off after a reset until started again.

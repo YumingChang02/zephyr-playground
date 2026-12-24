@@ -43,6 +43,11 @@ This repository is a unified Zephyr workspace and Python environment located at 
 │   │       └── main.c
 │   └── build/                      <-- Build output artifacts
 │
+├── ESP32-C5-WROOM-1-N8R8/          <-- ESP32-C5-WROOM-1-N8R8 module / DevKitC-1 (RISC-V)
+│   └── wireless_uart/              <-- BLE / ESP-NOW UART bridge (port of ESP32-S3-GEEK)
+│       ├── app/
+│       └── build/                  <-- Build output artifacts
+│
 └── ESP32-C6-LCD-147/               <-- Waveshare ESP32-C6-LCD-1.47 project (RISC-V)
     ├── app/
     │   ├── CMakeLists.txt
