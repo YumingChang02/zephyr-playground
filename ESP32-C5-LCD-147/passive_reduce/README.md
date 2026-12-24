@@ -121,3 +121,12 @@ the previous image after an update.
 
 A watchdog resets the board if the motor (2 s), sensor (10 s) or web server (30 s) thread stops
 responding, or if the whole system hangs. Motors stay off after a reset until started again.
+
+### Serial output
+
+App logs go to both ports at the same time:
+
+- **USB:** the board's USB-C port (USB Serial/JTAG, usually `/dev/ttyACM0`, any baud rate)
+- **UART:** the TX/RX pins (TX = `GPIO 11`, RX = `GPIO 12`, 115200 8N1, 3.3 V)
+
+MCUboot's own messages only go to the TX/RX pins.

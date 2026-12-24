@@ -543,11 +543,8 @@ static void get_formatted_time(char *iso_buf, size_t iso_len, char *date_buf, si
 	struct tm t;
 	gmtime_r(&now_sec, &t);
 
-	snprintf(iso_buf, iso_len, "%04d-%02d-%02dT%02d:%02d:%02d",
-	         t.tm_year + 1900, t.tm_mon + 1, t.tm_mday,
-	         t.tm_hour, t.tm_min, t.tm_sec);
-	snprintf(date_buf, date_len, "%04d-%02d-%02d",
-	         t.tm_year + 1900, t.tm_mon + 1, t.tm_mday);
+	strftime(iso_buf, iso_len, "%Y-%m-%dT%H:%M:%S", &t);
+	strftime(date_buf, date_len, "%Y-%m-%d", &t);
 }
 
 /* ========================================================================= */

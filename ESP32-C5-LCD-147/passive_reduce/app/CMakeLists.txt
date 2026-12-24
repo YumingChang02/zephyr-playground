@@ -12,6 +12,7 @@ target_include_directories(app PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_sources(app PRIVATE
 	src/main.c
 	src/build_info.c
+	src/uart0_log_backend.c
 )
 
 # Regenerate the build time and git commit on every build
