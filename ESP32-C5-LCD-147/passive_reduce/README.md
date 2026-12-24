@@ -76,7 +76,16 @@ Wi-Fi credentials are stored in `app/credentials.conf` (ignored by Git):
    ```ini
    CONFIG_APP_WIFI_SSID="YourNetworkSSID"
    CONFIG_APP_WIFI_PSK="YourNetworkPassword"
+
+   # Optional: up to four more networks (_2 to _5)
+   CONFIG_APP_WIFI_SSID_2="SecondSSID"
+   CONFIG_APP_WIFI_PSK_2="SecondPassword"
    ```
+
+The board scans and tries the saved networks it finds, strongest first, each with its own password.
+If one fails, or gives no IP address within 60 seconds, it tries the next. Saved networks missing
+from the scan are tried last, so hidden networks work too. Once connected it stays on that network
+until the link drops, then scans again. A static IP, if set, applies to every saved network.
 
 ---
 
@@ -101,6 +110,14 @@ ESP32_IP=<device-ip> ./ota.sh passive_reduce
 After an OTA update the new image runs unconfirmed until it has served the dashboard for about
 10 seconds. If it is reset before that (crash, power loss, or no Wi-Fi), MCUboot restores the
 previous image on the next boot.
+
+To check an update, look at the line under the dashboard title, or run
+`curl http://<device-ip>/api/info`. It shows the version, build time, git commit (`-dirty` means
+uncommitted changes), slot and whether the image is confirmed. The build time changes on every
+build. The version comes from `app/VERSION`, so raise it there for each release.
+
+The running image is always in slot 0, because MCUboot swaps the new image into it. Slot 1 holds
+the previous image after an update.
 
 A watchdog resets the board if the motor (2 s), sensor (10 s) or web server (30 s) thread stops
 responding, or if the whole system hangs. Motors stay off after a reset until started again.

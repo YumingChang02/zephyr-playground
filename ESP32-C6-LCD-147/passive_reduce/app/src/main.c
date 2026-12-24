@@ -31,12 +31,16 @@
 #include <errno.h>
 #include <time.h>
 
+#include <zephyr/app_version.h>
+
+#include "build_info.h"
 #include "telemetry.h"
 
 /* ========================================================================= */
 /* Firmware Version                                                          */
 /* ========================================================================= */
-#define FW_VERSION "v1.0.0-c6-dual-passive-reduce"
+/* The number comes from the app's VERSION file, which also versions the signed image */
+#define FW_VERSION "v" APP_VERSION_STRING "-c6-dual-passive-reduce"
 
 /* ========================================================================= */
 /* Thread Priorities & Stack Sizes (Zephyr Preemptive RTOS)                  */
@@ -1677,7 +1681,8 @@ static const char INDEX_HTML[] =
 "<input type='file' id='otaf' accept='.bin' style='width:205px'>"
 "<button onclick='doOta()'>Upload OTA (.signed.bin)</button>"
 "<button class='danger' onclick='fetch(\"/api/reboot\",{method:\"POST\"})'>Reboot</button>"
-"<span id='otast' style='font-size:.8rem'></span></div></div>"
+"<span id='otast' style='font-size:.8rem'></span></div>"
+"<div id='fw' style='flex-basis:100%;font-size:.78rem;color:#94a3b8'>Reading build info...</div></div>"
 "<div class='grid'>"
 "<div class='card'><h2><span>Motor 1 (FG1=GPIO0 / PWM1=GPIO1 / INA260@0x41)</span><span id='cl1'>--</span></h2>"
 "<div class='stats'>"
@@ -1726,8 +1731,17 @@ static const char INDEX_HTML[] =
 "<div class='card'><h2><span>Motor 2 Calibration</span></h2><div id='cal2'></div></div>"
 "</div>"
 "<script>"
-"const es=new EventSource('/events');"
-"es.onmessage=e=>{const d=JSON.parse(e.data);"
+"let es,seen=0,busy=false,ota=null,inf=null,tm=0;"
+"async function info(){clearTimeout(tm);let i;"
+"try{i=await(await fetch('/api/info',{signal:AbortSignal.timeout(4000)})).json();}catch(e){if(ota)tm=setTimeout(info,2000);return;}"
+"inf=i;document.getElementById('fw').textContent=`Version ${i.ver} | Built ${i.built} | Commit ${i.git} | Running from slot ${i.slot} (${i.confirmed?'confirmed':'on trial, not confirmed yet'}) | Slot ${1-i.slot}: ${i.other?'v'+i.other:'no image'}`;"
+/* A shorter uptime than the time since the upload means the board has rebooted */
+"if(ota&&i.up<(Date.now()-ota.t)/1000){const same=i.built===ota.built;"
+"document.getElementById('otast').textContent=same?'Not updated: still the same build as before the upload':i.confirmed?'Update confirmed':'New build running, waiting for confirmation...';"
+"if(same||i.confirmed)ota=null;}"
+"if(ota||!i.confirmed)tm=setTimeout(info,2000);}"
+"function conn(){if(es)es.close();seen=Date.now();es=new EventSource('/events');es.onopen=info;"
+"es.onmessage=e=>{seen=Date.now();const d=JSON.parse(e.data);"
 "document.getElementById('st').textContent=`${d.time} | Stage:${d.prof_sec}/${d.prof_tot}s | Clients:${d.clients}`;"
 "document.getElementById('rpm1').textContent=d.rpm1;document.getElementById('pwm1').textContent=d.pwm1+'%';"
 "document.getElementById('pwr1').textContent=d.p1+' mW';document.getElementById('v1').textContent=d.v1+' V';"
@@ -1739,7 +1753,9 @@ static const char INDEX_HTML[] =
 "document.getElementById('dr2').textContent=(d.cl2_dp/10).toFixed(1)+'% / '+(d.cl2_dr/10).toFixed(1)+'%';};"
 "es.addEventListener('cal',e=>{const c=JSON.parse(e.data);"
 "document.getElementById('calst').textContent=c.status?`Calibrating (${c.status===1?'Air':'Water'}): ${c.prog}%`:'';"
-"drawCal('cal1',c.m1);drawCal('cal2',c.m2);});"
+"drawCal('cal1',c.m1);drawCal('cal2',c.m2);});}"
+/* A rebooting board never closes its connections, so reopen a silent stream */
+"setInterval(()=>{if(!busy&&Date.now()-seen>10000){document.getElementById('st').textContent='Reconnecting...';conn();}},1000);"
 "const COL={air:'#3987e5',water:'#d95926'},NM={air:'Air',water:'Water'};"
 "function chart(d,k,t){const W=360,H=150,L=44,B=22,T=20,R=10;"
 "const raw=Math.max(1,...d.air.map(q=>q[k]),...d.water.map(q=>q[k])),e=Math.pow(10,Math.floor(Math.log10(raw)));"
@@ -1773,8 +1789,13 @@ static const char INDEX_HTML[] =
 "fetch('/api/cl_cfg',{method:'POST',body:b});}"
 "async function doOta(){const f=document.getElementById('otaf').files[0];if(!f)return;"
 "document.getElementById('otast').textContent='Uploading...';"
-"const r=await fetch('/api/ota',{method:'POST',body:f});"
-"document.getElementById('otast').textContent=await r.text();}"
+"await info();const old=inf?inf.built:'';busy=true;"
+"try{const r=await fetch('/api/ota',{method:'POST',body:f});"
+"document.getElementById('otast').textContent=await r.text();"
+"if(r.ok){ota={built:old,t:Date.now()};tm=setTimeout(info,2000);}}"
+"catch(e){document.getElementById('otast').textContent='Upload failed: '+e.message;}"
+"busy=false;seen=Date.now();}"
+"conn();"
 "</script></body></html>";
 
 /* ========================================================================= */
@@ -1837,6 +1858,85 @@ static bool parse_kv_clamped(const char *body, const char *key, int lo, int hi, 
 	return true;
 }
 
+/* Version of the image in the slot that is not running, or "" if there is none */
+static void read_other_slot_version(uint8_t area_id, char *out, size_t out_len)
+{
+	/* Start of the MCUboot image header, little endian like this CPU */
+	struct {
+		uint32_t magic;
+		uint32_t unused[4];
+		struct mcuboot_img_sem_ver ver;
+	} hdr;
+	const struct flash_area *fa;
+	struct flash_sector sector;
+	uint32_t sectors = 1;
+
+	out[0] = '\0';
+	if (flash_area_open(area_id, &fa) != 0) return;
+
+	/* Uploads are written from the second sector, but a swap leaves the previous image
+	 * at the first one. boot_read_bank_header() only handles the latter until the new
+	 * image is confirmed, so look in both places, newest first.
+	 */
+	int rc = flash_area_get_sectors(area_id, &sectors, &sector); /* -ENOMEM: more exist */
+	off_t second = ((rc == 0 || rc == -ENOMEM) && sectors == 1) ? (off_t)sector.fs_size : 0;
+	const off_t starts[] = { second, 0 };
+
+	for (size_t i = 0; i < ARRAY_SIZE(starts); i++) {
+		if (flash_area_read(fa, starts[i], &hdr, sizeof(hdr)) == 0 && hdr.magic == 0x96f3b83dU) {
+			snprintf(out, out_len, "%u.%u.%u", hdr.ver.major, hdr.ver.minor, hdr.ver.revision);
+			break;
+		}
+	}
+	flash_area_close(fa);
+}
+
+static void send_build_info(int fd, bool confirmed)
+{
+	bool in_slot0 = boot_fetch_active_slot() == PARTITION_ID(slot0_partition);
+	char other[16];
+	char buf[384];
+
+	read_other_slot_version(in_slot0 ? PARTITION_ID(slot1_partition) : PARTITION_ID(slot0_partition),
+	                        other, sizeof(other));
+	int len = snprintf(buf, sizeof(buf),
+	                   "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+	                   "Cache-Control: no-store\r\nConnection: close\r\n\r\n"
+	                   "{\"ver\":\"" APP_VERSION_STRING "\",\"built\":\"%s\",\"git\":\"%s\",\"slot\":%d,"
+	                   "\"confirmed\":%s,\"other\":\"%s\",\"up\":%u}\n",
+	                   build_time, build_git, in_slot0 ? 0 : 1, confirmed ? "true" : "false",
+	                   other, (uint32_t)(k_uptime_get() / 1000));
+	if (len > 0 && len < (int)sizeof(buf)) {
+		send_all(fd, buf, (size_t)len);
+	}
+}
+
+/* Saved networks, from credentials.conf */
+#define WIFI_NET(ssid_, psk_) { .ssid = ssid_, .psk = psk_ }
+static const struct {
+	const char *ssid;
+	const char *psk;
+} wifi_nets[] = {
+	WIFI_NET(CONFIG_APP_WIFI_SSID, CONFIG_APP_WIFI_PSK),
+	WIFI_NET(CONFIG_APP_WIFI_SSID_2, CONFIG_APP_WIFI_PSK_2),
+	WIFI_NET(CONFIG_APP_WIFI_SSID_3, CONFIG_APP_WIFI_PSK_3),
+	WIFI_NET(CONFIG_APP_WIFI_SSID_4, CONFIG_APP_WIFI_PSK_4),
+	WIFI_NET(CONFIG_APP_WIFI_SSID_5, CONFIG_APP_WIFI_PSK_5),
+};
+/* The driver copies these into fixed 32 and 64 byte fields without checking */
+#define WIFI_NET_CHECK(ssid_, psk_) \
+	BUILD_ASSERT(sizeof(ssid_) - 1 <= 32 && sizeof(psk_) - 1 <= 63, "Wi-Fi SSID or password too long")
+WIFI_NET_CHECK(CONFIG_APP_WIFI_SSID, CONFIG_APP_WIFI_PSK);
+WIFI_NET_CHECK(CONFIG_APP_WIFI_SSID_2, CONFIG_APP_WIFI_PSK_2);
+WIFI_NET_CHECK(CONFIG_APP_WIFI_SSID_3, CONFIG_APP_WIFI_PSK_3);
+WIFI_NET_CHECK(CONFIG_APP_WIFI_SSID_4, CONFIG_APP_WIFI_PSK_4);
+WIFI_NET_CHECK(CONFIG_APP_WIFI_SSID_5, CONFIG_APP_WIFI_PSK_5);
+
+#define WIFI_NOT_SEEN INT8_MIN
+static volatile int8_t wifi_net_rssi[ARRAY_SIZE(wifi_nets)]; /* strongest AP in the last scan */
+static volatile bool wifi_scan_done = false;
+static volatile bool wifi_connect_failed = false;
+
 static struct net_mgmt_event_callback wifi_cb;
 static struct net_mgmt_event_callback ipv4_cb;
 
@@ -1857,7 +1957,18 @@ static void publish_ip_address(struct net_if *iface)
 
 static void wifi_mgmt_handler(struct net_mgmt_event_callback *cb, uint64_t mgmt_event, struct net_if *iface)
 {
-	if (mgmt_event == NET_EVENT_WIFI_CONNECT_RESULT) {
+	if (mgmt_event == NET_EVENT_WIFI_SCAN_RESULT) {
+		const struct wifi_scan_result *ap = (const struct wifi_scan_result *)cb->info;
+		for (size_t i = 0; ap && i < ARRAY_SIZE(wifi_nets); i++) {
+			size_t len = strlen(wifi_nets[i].ssid);
+			if (len > 0 && len == ap->ssid_length && memcmp(wifi_nets[i].ssid, ap->ssid, len) == 0 &&
+			    ap->rssi > wifi_net_rssi[i]) {
+				wifi_net_rssi[i] = ap->rssi;
+			}
+		}
+	} else if (mgmt_event == NET_EVENT_WIFI_SCAN_DONE) {
+		wifi_scan_done = true;
+	} else if (mgmt_event == NET_EVENT_WIFI_CONNECT_RESULT) {
 		const struct wifi_status *status = (const struct wifi_status *)cb->info;
 		if (status && status->status == 0) {
 			wifi_connected = true;
@@ -1871,7 +1982,10 @@ static void wifi_mgmt_handler(struct net_mgmt_event_callback *cb, uint64_t mgmt_
 		} else {
 			wifi_connected = false;
 			wifi_has_ip = false;
-			printk("[Wi-Fi] Connect failed (%d)\n", status ? status->status : -1);
+			wifi_connect_failed = true;
+			printk("[Wi-Fi] Connect failed (%d)%s\n", status ? status->status : -1,
+			       (status && status->conn_status == WIFI_STATUS_CONN_WRONG_PASSWORD) ?
+			       ", check the password" : "");
 		}
 	} else if (mgmt_event == NET_EVENT_WIFI_DISCONNECT_RESULT) {
 		wifi_connected = false;
@@ -1889,23 +2003,125 @@ static void ipv4_mgmt_handler(struct net_mgmt_event_callback *cb, uint64_t mgmt_
 	}
 }
 
-static void trigger_wifi_connect(void)
+static int wifi_connect_to(struct net_if *iface, int idx)
 {
-	struct net_if *iface = net_if_get_default();
-	if (!iface) return;
-
 	struct wifi_connect_req_params params = {0};
-	params.ssid = CONFIG_APP_WIFI_SSID;
-	params.ssid_length = strlen(CONFIG_APP_WIFI_SSID);
-	params.psk = CONFIG_APP_WIFI_PSK;
-	params.psk_length = strlen(CONFIG_APP_WIFI_PSK);
+	params.ssid = wifi_nets[idx].ssid;
+	params.ssid_length = strlen(wifi_nets[idx].ssid);
+	params.psk = wifi_nets[idx].psk;
+	params.psk_length = strlen(wifi_nets[idx].psk);
 	params.security = (params.psk_length > 0) ? WIFI_SECURITY_TYPE_PSK : WIFI_SECURITY_TYPE_NONE;
 	params.channel = WIFI_CHANNEL_ANY;
 	params.band = WIFI_FREQ_BAND_UNKNOWN;
 	params.mfp = WIFI_MFP_OPTIONAL;
 
-	if (params.ssid_length > 0) {
-		net_mgmt(NET_REQUEST_WIFI_CONNECT, iface, &params, sizeof(params));
+	return net_mgmt(NET_REQUEST_WIFI_CONNECT, iface, &params, sizeof(params));
+}
+
+#define WIFI_SCAN_TIMEOUT_MS    20000
+#define WIFI_CONNECT_TIMEOUT_MS 20000
+#define WIFI_NO_IP_TIMEOUT_MS   60000
+#define WIFI_RESCAN_DELAY_MS    5000
+#define WIFI_NEXT_DELAY_MS      500 /* lets late events of the previous attempt drain */
+
+/* Fills order[] with the saved networks: those in range, strongest first, then the
+ * rest in saved order, since a hidden network never shows up in a scan by name.
+ */
+static int wifi_rank_networks(uint8_t *order)
+{
+	int n = 0;
+
+	for (size_t i = 0; i < ARRAY_SIZE(wifi_nets); i++) {
+		if (wifi_nets[i].ssid[0] == '\0') continue;
+		int pos = n++;
+		while (pos > 0 && wifi_net_rssi[order[pos - 1]] < wifi_net_rssi[i]) {
+			order[pos] = order[pos - 1];
+			pos--;
+		}
+		order[pos] = (uint8_t)i;
+	}
+	return n;
+}
+
+/* Called from the HTTP loop. Never blocks: scan, then try each network in turn. */
+static void wifi_manage(void)
+{
+	static enum { W_IDLE, W_SCANNING, W_NEXT, W_CONNECTING, W_UP } state = W_IDLE;
+	static uint8_t order[ARRAY_SIZE(wifi_nets)];
+	static int count, pos;
+	static int64_t deadline; /* W_IDLE and W_NEXT: when to go on. Others: when to give up */
+	struct net_if *iface = net_if_get_default();
+	int64_t now = k_uptime_get();
+
+	if (!iface) return;
+
+	switch (state) {
+	case W_IDLE:
+		if (now < deadline) break;
+		for (size_t i = 0; i < ARRAY_SIZE(wifi_nets); i++) {
+			wifi_net_rssi[i] = WIFI_NOT_SEEN;
+		}
+		wifi_scan_done = false;
+		if (net_mgmt(NET_REQUEST_WIFI_SCAN, iface, NULL, 0) != 0) {
+			printk("[Wi-Fi] Scan failed to start, trying saved networks in order\n");
+			wifi_scan_done = true;
+		}
+		deadline = now + WIFI_SCAN_TIMEOUT_MS;
+		state = W_SCANNING;
+		break;
+	case W_SCANNING:
+		if (!wifi_scan_done && now < deadline) break;
+		count = wifi_rank_networks(order);
+		pos = 0;
+		deadline = now;
+		state = W_NEXT;
+		break;
+	case W_NEXT:
+		if (now < deadline || wifi_connected) break;
+		if (pos >= count) {
+			deadline = now + WIFI_RESCAN_DELAY_MS;
+			state = W_IDLE;
+			break;
+		}
+		int idx = order[pos++];
+		if (wifi_net_rssi[idx] == WIFI_NOT_SEEN) {
+			printk("[Wi-Fi] Trying \"%s\" (not seen in scan)\n", wifi_nets[idx].ssid);
+		} else {
+			printk("[Wi-Fi] Trying \"%s\" (%d dBm)\n", wifi_nets[idx].ssid, wifi_net_rssi[idx]);
+		}
+		wifi_connect_failed = false;
+		if (wifi_connect_to(iface, idx) != 0) {
+			wifi_connect_failed = true;
+		}
+		deadline = now + WIFI_CONNECT_TIMEOUT_MS;
+		state = W_CONNECTING;
+		break;
+	case W_CONNECTING:
+		if (wifi_connected) {
+			deadline = now + WIFI_NO_IP_TIMEOUT_MS;
+			state = W_UP;
+		} else if (wifi_connect_failed || now >= deadline) {
+			if (!wifi_connect_failed) {
+				printk("[Wi-Fi] Connect timed out\n");
+				net_mgmt(NET_REQUEST_WIFI_DISCONNECT, iface, NULL, 0);
+			}
+			deadline = now + WIFI_NEXT_DELAY_MS;
+			state = W_NEXT;
+		}
+		break;
+	case W_UP:
+		if (!wifi_connected) {
+			deadline = now; /* link lost: another saved network may be better now */
+			state = W_IDLE;
+		} else if (wifi_has_ip) {
+			deadline = now + WIFI_NO_IP_TIMEOUT_MS;
+		} else if (now >= deadline) {
+			printk("[Wi-Fi] No IP address on this network, trying the next one\n");
+			net_mgmt(NET_REQUEST_WIFI_DISCONNECT, iface, NULL, 0);
+			deadline = now + WIFI_NEXT_DELAY_MS;
+			state = W_NEXT;
+		}
+		break;
 	}
 }
 
@@ -1925,7 +2141,8 @@ static void wifi_http_thread_fn(void *p1, void *p2, void *p3)
 	}
 
 	net_mgmt_init_event_callback(&wifi_cb, wifi_mgmt_handler,
-	                             NET_EVENT_WIFI_CONNECT_RESULT | NET_EVENT_WIFI_DISCONNECT_RESULT);
+	                             NET_EVENT_WIFI_CONNECT_RESULT | NET_EVENT_WIFI_DISCONNECT_RESULT |
+	                             NET_EVENT_WIFI_SCAN_RESULT | NET_EVENT_WIFI_SCAN_DONE);
 	net_mgmt_add_event_callback(&wifi_cb);
 
 	net_mgmt_init_event_callback(&ipv4_cb, ipv4_mgmt_handler, NET_EVENT_IPV4_ADDR_ADD);
@@ -1947,8 +2164,6 @@ static void wifi_http_thread_fn(void *p1, void *p2, void *p3)
 		if (iface) net_dhcpv4_start(iface);
 	}
 
-	trigger_wifi_connect();
-
 	int server_fd = -1;
 	int64_t server_up_ms = 0;
 	uint32_t server_up_sample_id = 0;
@@ -1956,7 +2171,6 @@ static void wifi_http_thread_fn(void *p1, void *p2, void *p3)
 	if (!img_confirmed) {
 		printk("[OTA] Running unconfirmed image, a reset now would roll back\n");
 	}
-	int64_t last_reconnect_attempt = 0;
 
 	while (1) {
 		task_wdt_feed(wdt_http_ch);
@@ -1965,13 +2179,7 @@ static void wifi_http_thread_fn(void *p1, void *p2, void *p3)
 			sys_reboot(SYS_REBOOT_COLD);
 		}
 
-		if (!wifi_connected) {
-			int64_t now = k_uptime_get();
-			if (now - last_reconnect_attempt > 10000LL) {
-				last_reconnect_attempt = now;
-				trigger_wifi_connect();
-			}
-		}
+		wifi_manage();
 
 		if (!wifi_has_ip) {
 			close_all_sse_clients();
@@ -2057,6 +2265,9 @@ static void wifi_http_thread_fn(void *p1, void *p2, void *p3)
 						} else {
 							zsock_close(cfd);
 						}
+					} else if (strncmp(req, "GET /api/info", 13) == 0) {
+						send_build_info(cfd, img_confirmed);
+						zsock_close(cfd);
 					} else if (strncmp(req, "POST /api/pwm", 13) == 0) {
 						int act = 0, mpwm = 0, mask = 3;
 						parse_kv_int(body, "action", &act);
@@ -2293,6 +2504,7 @@ int main(void)
 {
 	printk("\n=================================================================\n");
 	printk("ESP32-C6 Dual-Motor Passive-Reduce (" FW_VERSION ")\n");
+	printk("Built %s, commit %s\n", build_time, build_git);
 	printk("=================================================================\n");
 
 	if (!device_is_ready(app_timer)) {

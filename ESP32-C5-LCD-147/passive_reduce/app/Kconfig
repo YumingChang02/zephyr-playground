@@ -8,19 +8,55 @@ menu "Application Wi-Fi Configuration"
 config APP_WIFI_SSID
 	string "Wi-Fi SSID"
 	help
-	  SSID of the Wi-Fi network to connect to.
+	  SSID of the first saved Wi-Fi network. Up to five can be saved. The
+	  board scans and joins the strongest one it finds, using that
+	  network's own password.
 
 config APP_WIFI_PSK
 	string "Wi-Fi Password (PSK)"
 	help
-	  WPA2/WPA3 pre-shared key (password) of the Wi-Fi network.
+	  WPA2/WPA3 pre-shared key (password) of the first saved network. Leave
+	  a password empty for an open network.
+
+config APP_WIFI_SSID_2
+	string "Wi-Fi SSID 2 (Optional)"
+	default ""
+
+config APP_WIFI_PSK_2
+	string "Wi-Fi Password 2 (Optional)"
+	default ""
+
+config APP_WIFI_SSID_3
+	string "Wi-Fi SSID 3 (Optional)"
+	default ""
+
+config APP_WIFI_PSK_3
+	string "Wi-Fi Password 3 (Optional)"
+	default ""
+
+config APP_WIFI_SSID_4
+	string "Wi-Fi SSID 4 (Optional)"
+	default ""
+
+config APP_WIFI_PSK_4
+	string "Wi-Fi Password 4 (Optional)"
+	default ""
+
+config APP_WIFI_SSID_5
+	string "Wi-Fi SSID 5 (Optional)"
+	default ""
+
+config APP_WIFI_PSK_5
+	string "Wi-Fi Password 5 (Optional)"
+	default ""
 
 config APP_STATIC_IP
 	string "Static IPv4 Address (Optional)"
 	default ""
 	help
 	  Optional static IPv4 address (e.g. "192.168.1.250").
-	  If empty, DHCPv4 is used automatically.
+	  If empty, DHCPv4 is used automatically. A static address applies to
+	  every saved network.
 
 config APP_STATIC_NETMASK
 	string "Static IPv4 Netmask"
