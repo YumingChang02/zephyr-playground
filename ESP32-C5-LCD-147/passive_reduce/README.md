@@ -122,6 +122,18 @@ the previous image after an update.
 A watchdog resets the board if the motor (2 s), sensor (10 s) or web server (30 s) thread stops
 responding, or if the whole system hangs. Motors stay off after a reset until started again.
 
+### Downloading CSV logs
+
+The dashboard lists the CSV files on the SD card, each with a download link. From a terminal:
+
+```bash
+curl http://<device-ip>/api/files
+curl -OJ "http://<device-ip>/api/download?file=tel_2026-12-24.csv"
+```
+
+One download runs at a time. Today's log can be downloaded while it is still recording; you get
+what was saved when the download started.
+
 ### Serial output
 
 App logs go to both ports at the same time:

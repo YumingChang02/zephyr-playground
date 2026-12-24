@@ -50,6 +50,7 @@
 #define PRIORITY_DISPLAY                5   /* ST7789 LCD Engine */
 #define PRIORITY_WIFI_HTTP              8   /* Web Server & SSE Streaming */
 #define PRIORITY_SD_LOGGER              9   /* FAT32 File Logger */
+#define PRIORITY_DOWNLOAD               10  /* SD File List & CSV Download */
 #define PRIORITY_NTP                    11  /* Background Clock Sync */
 
 #define STACK_MOTOR_SPEED               4096
@@ -57,6 +58,7 @@
 #define STACK_DISPLAY                   4096
 #define STACK_WIFI_HTTP                 10240
 #define STACK_SD_LOGGER                 4096
+#define STACK_DOWNLOAD                  4096
 #define STACK_NTP                       2048
 
 K_THREAD_STACK_DEFINE(motor_speed_stack, STACK_MOTOR_SPEED);
@@ -64,6 +66,7 @@ K_THREAD_STACK_DEFINE(sensor_stack, STACK_SENSOR);
 K_THREAD_STACK_DEFINE(display_stack, STACK_DISPLAY);
 K_THREAD_STACK_DEFINE(wifi_http_stack, STACK_WIFI_HTTP);
 K_THREAD_STACK_DEFINE(sd_logger_stack, STACK_SD_LOGGER);
+K_THREAD_STACK_DEFINE(download_stack, STACK_DOWNLOAD);
 K_THREAD_STACK_DEFINE(ntp_stack, STACK_NTP);
 
 static struct k_thread motor_speed_thread_data;
@@ -71,6 +74,7 @@ static struct k_thread sensor_thread_data;
 static struct k_thread display_thread_data;
 static struct k_thread wifi_http_thread_data;
 static struct k_thread sd_logger_thread_data;
+static struct k_thread download_thread_data;
 static struct k_thread ntp_thread_data;
 
 /* ========================================================================= */
@@ -1101,8 +1105,12 @@ static void sensor_aggregator_thread_fn(void *p1, void *p2, void *p3)
 #define TIME_PANEL_W    94
 #define TIME_PANEL_H    168
 
-static uint16_t g_bar_buf[GAUGE_BAR_W * GAUGE_BAR_H];
-static uint16_t g_time_buf[TIME_PANEL_W * TIME_PANEL_H];
+/* Everything is drawn in horizontal strips through this one buffer, to save RAM */
+#define GAUGE_STRIP_H   20
+static uint16_t g_lcd_buf[GAUGE_BAR_W * GAUGE_STRIP_H];
+BUILD_ASSERT(GAUGE_BAR_H % GAUGE_STRIP_H == 0);
+#define TIME_STRIP_H    ((int)ARRAY_SIZE(g_lcd_buf) / TIME_PANEL_W)
+#define CLEAR_STRIP_H   ((int)ARRAY_SIZE(g_lcd_buf) / LCD_W)
 
 static inline uint16_t rgb565(uint8_t r, uint8_t g, uint8_t b)
 {
@@ -1213,6 +1221,18 @@ static void draw_string_scaled(uint16_t *buf, int buf_w, int buf_h,
 	}
 }
 
+static void lcd_write_strip(int x, int y, int w, int h)
+{
+	struct display_buffer_descriptor desc = {
+		.buf_size = w * h * sizeof(uint16_t),
+		.width = w,
+		.height = h,
+		.pitch = w,
+		.frame_incomplete = false,
+	};
+	display_write(display_dev, x, y, &desc, g_lcd_buf);
+}
+
 static void render_dual_gauge_bar(int x, int y, uint32_t pct1, uint32_t pct2,
                                   uint16_t fill_color1, uint16_t fill_color2)
 {
@@ -1230,27 +1250,21 @@ static void render_dual_gauge_bar(int x, int y, uint32_t pct1, uint32_t pct2,
 
 	for (int row = 0; row < GAUGE_BAR_H; row++) {
 		for (int col = 0; col < GAUGE_BAR_W; col++) {
-			int idx = row * GAUGE_BAR_W + col;
+			int idx = (row % GAUGE_STRIP_H) * GAUGE_BAR_W + col;
 			if (row == 0 || row == GAUGE_BAR_H - 1 || col == 0 || col == GAUGE_BAR_W - 1) {
-				g_bar_buf[idx] = border_color;
+				g_lcd_buf[idx] = border_color;
 			} else if (row == mid - 1 || row == mid) {
-				g_bar_buf[idx] = empty_color;
+				g_lcd_buf[idx] = empty_color;
 			} else if (row < mid - 1) {
-				g_bar_buf[idx] = ((uint32_t)(col - 1) < fill_w1) ? fill_color1 : empty_color;
+				g_lcd_buf[idx] = ((uint32_t)(col - 1) < fill_w1) ? fill_color1 : empty_color;
 			} else {
-				g_bar_buf[idx] = ((uint32_t)(col - 1) < fill_w2) ? fill_color2 : empty_color;
+				g_lcd_buf[idx] = ((uint32_t)(col - 1) < fill_w2) ? fill_color2 : empty_color;
 			}
 		}
+		if ((row + 1) % GAUGE_STRIP_H == 0) {
+			lcd_write_strip(x, y + row + 1 - GAUGE_STRIP_H, GAUGE_BAR_W, GAUGE_STRIP_H);
+		}
 	}
-
-	struct display_buffer_descriptor desc = {
-		.buf_size = sizeof(g_bar_buf),
-		.width = GAUGE_BAR_W,
-		.height = GAUGE_BAR_H,
-		.pitch = GAUGE_BAR_W,
-		.frame_incomplete = false,
-	};
-	display_write(display_dev, x, y, &desc, g_bar_buf);
 }
 
 static void render_load_bar(int x, int y, uint32_t left_pct, uint32_t right_pct,
@@ -1270,29 +1284,23 @@ static void render_load_bar(int x, int y, uint32_t left_pct, uint32_t right_pct,
 
 	for (int row = 0; row < GAUGE_BAR_H; row++) {
 		for (int col = 0; col < GAUGE_BAR_W; col++) {
-			int idx = row * GAUGE_BAR_W + col;
+			int idx = (row % GAUGE_STRIP_H) * GAUGE_BAR_W + col;
 			if (row == 0 || row == GAUGE_BAR_H - 1 || col == 0 || col == GAUGE_BAR_W - 1) {
-				g_bar_buf[idx] = border_color;
+				g_lcd_buf[idx] = border_color;
 			} else if (col == mid_col - 1 || col == mid_col) {
-				g_bar_buf[idx] = base_color;
+				g_lcd_buf[idx] = base_color;
 			} else if (col < mid_col - 1) {
 				uint32_t dist = (uint32_t)((mid_col - 1) - col);
-				g_bar_buf[idx] = (dist <= left_w) ? left_color : empty_color;
+				g_lcd_buf[idx] = (dist <= left_w) ? left_color : empty_color;
 			} else {
 				uint32_t dist = (uint32_t)(col - mid_col);
-				g_bar_buf[idx] = (dist <= right_w) ? right_color : empty_color;
+				g_lcd_buf[idx] = (dist <= right_w) ? right_color : empty_color;
 			}
 		}
+		if ((row + 1) % GAUGE_STRIP_H == 0) {
+			lcd_write_strip(x, y + row + 1 - GAUGE_STRIP_H, GAUGE_BAR_W, GAUGE_STRIP_H);
+		}
 	}
-
-	struct display_buffer_descriptor desc = {
-		.buf_size = sizeof(g_bar_buf),
-		.width = GAUGE_BAR_W,
-		.height = GAUGE_BAR_H,
-		.pitch = GAUGE_BAR_W,
-		.frame_incomplete = false,
-	};
-	display_write(display_dev, x, y, &desc, g_bar_buf);
 }
 
 static void render_time_panel(int x, int y, uint8_t mon, uint8_t day,
@@ -1305,64 +1313,46 @@ static void render_time_panel(int x, int y, uint8_t mon, uint8_t day,
 	uint16_t date_col     = is_synced ? rgb565(0, 63, 31) : rgb565(31, 40, 0);
 	uint16_t time_col     = rgb565(31, 63, 31);
 
-	for (int row = 0; row < TIME_PANEL_H; row++) {
-		for (int col = 0; col < TIME_PANEL_W; col++) {
-			int idx = row * TIME_PANEL_W + col;
-			if (row == 0 || row == TIME_PANEL_H - 1 || col == 0 || col == TIME_PANEL_W - 1) {
-				g_time_buf[idx] = border_color;
-			} else {
-				g_time_buf[idx] = bg_color;
-			}
-		}
-	}
-
 	const char *sync_str = is_synced ? "SYNC" : "NTP";
 	int sw = measure_string_scaled(sync_str, 2, 2);
-	draw_string_scaled(g_time_buf, TIME_PANEL_W, TIME_PANEL_H, (TIME_PANEL_W - sw) / 2, 14, sync_str, sync_col, 2, 2);
 
 	char date_str[10];
 	snprintf(date_str, sizeof(date_str), "%02u/%02u", mon, day);
 	int dw = measure_string_scaled(date_str, 2, 2);
-	draw_string_scaled(g_time_buf, TIME_PANEL_W, TIME_PANEL_H, (TIME_PANEL_W - dw) / 2, 52, date_str, date_col, 2, 2);
 
 	char time_str[16];
 	snprintf(time_str, sizeof(time_str), "%02u:%02u:%02u", hour, min, sec);
 	int tw = measure_string_scaled(time_str, 2, 1);
-	draw_string_scaled(g_time_buf, TIME_PANEL_W, TIME_PANEL_H, (TIME_PANEL_W - tw) / 2, 90, time_str, time_col, 2, 1);
 
 	char rem_str[16];
 	uint32_t rm = rem_sec / 60U;
 	uint32_t rs = rem_sec % 60U;
 	snprintf(rem_str, sizeof(rem_str), "%02u'%02u\"", rm, rs);
 	int rw = measure_string_scaled(rem_str, 2, 1);
-	draw_string_scaled(g_time_buf, TIME_PANEL_W, TIME_PANEL_H, (TIME_PANEL_W - rw) / 2, 128, rem_str, rgb565(0, 63, 0), 2, 1);
 
-	struct display_buffer_descriptor desc = {
-		.buf_size = sizeof(g_time_buf),
-		.width = TIME_PANEL_W,
-		.height = TIME_PANEL_H,
-		.pitch = TIME_PANEL_W,
-		.frame_incomplete = false,
-	};
-	display_write(display_dev, x, y, &desc, g_time_buf);
+	/* draw_string_scaled() clips text to the strip */
+	for (int top = 0; top < TIME_PANEL_H; top += TIME_STRIP_H) {
+		int h = MIN(TIME_STRIP_H, TIME_PANEL_H - top);
+		for (int i = 0; i < h; i++) {
+			int row = top + i;
+			for (int col = 0; col < TIME_PANEL_W; col++) {
+				bool border = row == 0 || row == TIME_PANEL_H - 1 || col == 0 || col == TIME_PANEL_W - 1;
+				g_lcd_buf[i * TIME_PANEL_W + col] = border ? border_color : bg_color;
+			}
+		}
+		draw_string_scaled(g_lcd_buf, TIME_PANEL_W, h, (TIME_PANEL_W - sw) / 2, 14 - top, sync_str, sync_col, 2, 2);
+		draw_string_scaled(g_lcd_buf, TIME_PANEL_W, h, (TIME_PANEL_W - dw) / 2, 52 - top, date_str, date_col, 2, 2);
+		draw_string_scaled(g_lcd_buf, TIME_PANEL_W, h, (TIME_PANEL_W - tw) / 2, 90 - top, time_str, time_col, 2, 1);
+		draw_string_scaled(g_lcd_buf, TIME_PANEL_W, h, (TIME_PANEL_W - rw) / 2, 128 - top, rem_str, rgb565(0, 63, 0), 2, 1);
+		lcd_write_strip(x, y + top, TIME_PANEL_W, h);
+	}
 }
 
 static void clear_screen_black(void)
 {
-	memset(g_bar_buf, 0, sizeof(g_bar_buf));
-	const int strip_h = 20;
-	struct display_buffer_descriptor desc = {
-		.buf_size = LCD_W * strip_h * sizeof(uint16_t),
-		.width = LCD_W,
-		.height = strip_h,
-		.pitch = LCD_W,
-		.frame_incomplete = false,
-	};
-	for (int y = 0; y < LCD_H; y += strip_h) {
-		int h = (y + strip_h <= LCD_H) ? strip_h : (LCD_H - y);
-		desc.height = h;
-		desc.buf_size = LCD_W * h * sizeof(uint16_t);
-		display_write(display_dev, 0, y, &desc, g_bar_buf);
+	memset(g_lcd_buf, 0, sizeof(g_lcd_buf));
+	for (int y = 0; y < LCD_H; y += CLEAR_STRIP_H) {
+		lcd_write_strip(0, y, LCD_W, MIN(CLEAR_STRIP_H, LCD_H - y));
 	}
 }
 
@@ -1727,6 +1717,8 @@ static const char INDEX_HTML[] =
 "<div class='card'><h2><span>Motor 1 Calibration</span></h2><div id='cal1'></div></div>"
 "<div class='card'><h2><span>Motor 2 Calibration</span></h2><div id='cal2'></div></div>"
 "</div>"
+"<div class='card'><h2><span>SD Card Logs (CSV)</span><button onclick='files()'>Refresh</button></h2>"
+"<div id='files' style='font-size:.8rem;max-height:320px;overflow:auto'>Loading...</div></div>"
 "<script>"
 "let es,seen=0,busy=false,ota=null,inf=null,tm=0;"
 "async function info(){clearTimeout(tm);let i;"
@@ -1792,7 +1784,14 @@ static const char INDEX_HTML[] =
 "if(r.ok){ota={built:old,t:Date.now()};tm=setTimeout(info,2000);}}"
 "catch(e){document.getElementById('otast').textContent='Upload failed: '+e.message;}"
 "busy=false;seen=Date.now();}"
-"conn();"
+"async function files(){const el=document.getElementById('files');try{const r=await fetch('/api/files');"
+"if(!r.ok){el.textContent=await r.text();return;}"
+/* Newest log first, calibration files last */
+"const k=f=>(f.n.startsWith('tel_')?'1':'0')+f.n,l=(await r.json()).files.sort((a,b)=>k(a)<k(b)?1:-1);"
+"el.innerHTML=l.length?'<table><tr><th>File</th><th>Size</th><th></th></tr>'+l.map(f=>`<tr><td>${f.n}</td><td>${f.s<1e6?(f.s/1e3).toFixed(1)+' kB':(f.s/1e6).toFixed(1)+' MB'}</td>`"
+"+`<td><a style='color:#38bdf8' href='/api/download?file=${f.n}' download>Download</a></td></tr>`).join('')+'</table>':'No CSV files yet';"
+"}catch(e){el.textContent='Could not read the file list, press Refresh';}}"
+"conn();files();"
 "</script></body></html>";
 
 /* ========================================================================= */
@@ -2123,6 +2122,136 @@ static void wifi_manage(void)
 }
 
 /* ========================================================================= */
+/* Thread 6: SD File List & CSV Download (Priority 10)                       */
+/* ========================================================================= */
+/* One request at a time, handed over by the HTTP thread so that a long download
+ * never blocks the dashboard. The thread owns the socket until it clears dl_busy.
+ */
+static K_SEM_DEFINE(dl_sem, 0, 1);
+static atomic_t dl_busy;
+static int dl_fd;
+static char dl_name[40]; /* empty: send the file list */
+static char dl_buf[4096];
+
+/* Unlike send_all(), must not feed the HTTP thread's watchdog */
+static bool dl_send(const char *data, size_t len)
+{
+	while (len > 0) {
+		ssize_t r = zsock_send(dl_fd, data, len, 0);
+		if (r <= 0) return false;
+		data += r;
+		len -= (size_t)r;
+	}
+	return true;
+}
+
+static void dl_send_error(const char *status, const char *msg)
+{
+	size_t len = 0;
+	buf_appendf(dl_buf, sizeof(dl_buf), &len, "HTTP/1.1 %s\r\nContent-Type: text/plain\r\n"
+	            "Cache-Control: no-store\r\nConnection: close\r\n\r\n%s", status, msg);
+	dl_send(dl_buf, len);
+}
+
+/* Copies a file name that ends at the character "end". Only plain names that end in .csv
+ * are accepted, so a request cannot leave the card's top folder.
+ */
+static bool dl_parse_name(const char *p, char end, char *out, size_t out_len)
+{
+	size_t n = 0;
+
+	while ((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') || (*p >= '0' && *p <= '9') ||
+	       *p == '_' || *p == '-' || *p == '.') {
+		if (n + 1 >= out_len) return false;
+		out[n++] = *p++;
+	}
+	out[n] = '\0';
+	return *p == end && n > 4 && strcasecmp(out + n - 4, ".csv") == 0;
+}
+
+static void dl_send_list(void)
+{
+	struct fs_dir_t dir;
+	struct fs_dirent ent;
+	size_t len = 0;
+	bool first = true;
+
+	fs_dir_t_init(&dir);
+	if (fs_opendir(&dir, "/SD:") != 0) {
+		dl_send_error("500 Error", "Cannot read the SD card");
+		return;
+	}
+	buf_appendf(dl_buf, sizeof(dl_buf), &len, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+	            "Cache-Control: no-store\r\nConnection: close\r\n\r\n{\"files\":[");
+	while (fs_readdir(&dir, &ent) == 0 && ent.name[0] != '\0') {
+		char name[sizeof(dl_name)];
+		/* List only what the download request accepts */
+		if (ent.type != FS_DIR_ENTRY_FILE || !dl_parse_name(ent.name, '\0', name, sizeof(name))) continue;
+		if (len > sizeof(dl_buf) - 100) {
+			if (!dl_send(dl_buf, len)) break;
+			len = 0;
+		}
+		buf_appendf(dl_buf, sizeof(dl_buf), &len, "%s{\"n\":\"%s\",\"s\":%u}",
+		            first ? "" : ",", name, (uint32_t)ent.size);
+		first = false;
+	}
+	fs_closedir(&dir);
+	buf_appendf(dl_buf, sizeof(dl_buf), &len, "]}\n");
+	dl_send(dl_buf, len);
+}
+
+static void dl_send_file(void)
+{
+	char path[sizeof(dl_name) + 8];
+	struct fs_dirent st;
+	struct fs_file_t f;
+	size_t len = 0;
+
+	snprintf(path, sizeof(path), "/SD:/%s", dl_name);
+	fs_file_t_init(&f);
+	if (fs_stat(path, &st) != 0 || st.type != FS_DIR_ENTRY_FILE || fs_open(&f, path, FS_O_READ) != 0) {
+		dl_send_error("404 Not Found", "No such file");
+		return;
+	}
+	/* Today's log keeps growing, so send exactly the size it had at the start. With the
+	 * length known, a browser reports a card error or a dropped link as a failed download.
+	 */
+	size_t left = st.size;
+	buf_appendf(dl_buf, sizeof(dl_buf), &len, "HTTP/1.1 200 OK\r\nContent-Type: text/csv\r\n"
+	            "Content-Length: %u\r\nContent-Disposition: attachment; filename=\"%s\"\r\n"
+	            "Cache-Control: no-store\r\nConnection: close\r\n\r\n", (uint32_t)left, dl_name);
+	bool ok = dl_send(dl_buf, len);
+	while (ok && left > 0) {
+		ssize_t n = fs_read(&f, dl_buf, MIN(left, sizeof(dl_buf)));
+		ok = n > 0 && dl_send(dl_buf, (size_t)n);
+		if (ok) left -= (size_t)n;
+	}
+	fs_close(&f);
+	printk("[Thread 6: Download] %s: %s\n", dl_name, ok ? "done" : "FAILED");
+}
+
+static void download_thread_fn(void *p1, void *p2, void *p3)
+{
+	ARG_UNUSED(p1);
+	ARG_UNUSED(p2);
+	ARG_UNUSED(p3);
+
+	while (1) {
+		k_sem_take(&dl_sem, K_FOREVER);
+		set_socket_timeouts(dl_fd, 500, 10000);
+		if (!sdcard_mounted) {
+			dl_send_error("503 Service Unavailable", "No SD card");
+		} else if (dl_name[0] == '\0') {
+			dl_send_list();
+		} else {
+			dl_send_file();
+		}
+		zsock_close(dl_fd);
+		atomic_clear(&dl_busy);
+	}
+}
+
+/* ========================================================================= */
 /* Thread 5: Web Dashboard, SSE, & OTA Server (Priority 8)                   */
 /* ========================================================================= */
 static void wifi_http_thread_fn(void *p1, void *p2, void *p3)
@@ -2265,6 +2394,23 @@ static void wifi_http_thread_fn(void *p1, void *p2, void *p3)
 					} else if (strncmp(req, "GET /api/info", 13) == 0) {
 						send_build_info(cfd, img_confirmed);
 						zsock_close(cfd);
+					} else if (strncmp(req, "GET /api/files ", 15) == 0 ||
+					           strncmp(req, "GET /api/download?file=", 23) == 0) {
+						char name[sizeof(dl_name)] = "";
+						bool is_file = req[9] == 'd';
+						if (is_file && !dl_parse_name(req + 23, ' ', name, sizeof(name))) {
+							static const char bad[] = "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\nBad file name";
+							send_all(cfd, bad, sizeof(bad) - 1);
+							zsock_close(cfd);
+						} else if (!atomic_cas(&dl_busy, 0, 1)) {
+							static const char busy[] = "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\nAnother download is running, try again later";
+							send_all(cfd, busy, sizeof(busy) - 1);
+							zsock_close(cfd);
+						} else {
+							strcpy(dl_name, name);
+							dl_fd = cfd;
+							k_sem_give(&dl_sem);
+						}
 					} else if (strncmp(req, "POST /api/pwm", 13) == 0) {
 						int act = 0, mpwm = 0, mask = 3;
 						parse_kv_int(body, "action", &act);
@@ -2543,6 +2689,11 @@ int main(void)
 	                K_THREAD_STACK_SIZEOF(wifi_http_stack),
 	                wifi_http_thread_fn, NULL, NULL, NULL,
 	                PRIORITY_WIFI_HTTP, 0, K_NO_WAIT);
+
+	k_thread_create(&download_thread_data, download_stack,
+	                K_THREAD_STACK_SIZEOF(download_stack),
+	                download_thread_fn, NULL, NULL, NULL,
+	                PRIORITY_DOWNLOAD, 0, K_NO_WAIT);
 
 	k_thread_create(&ntp_thread_data, ntp_stack,
 	                K_THREAD_STACK_SIZEOF(ntp_stack),
