@@ -85,7 +85,12 @@ Wi-Fi credentials are stored in `app/credentials.conf` (ignored by Git):
 The board scans and tries the saved networks it finds, strongest first, each with its own password.
 If one fails, or gives no IP address within 60 seconds, it tries the next. Saved networks missing
 from the scan are tried last, so hidden networks work too. Once connected it stays on that network
-until the link drops, then scans again. A static IP, if set, applies to every saved network.
+until the link drops, then scans again.
+
+5 GHz networks at -75 dBm or better come first, even if a 2.4 GHz signal is stronger. This also
+applies when both bands share one name. If 5 GHz fails or is too weak, the board uses 2.4 GHz.
+
+A static IP, if set, applies to every saved network.
 
 ---
 

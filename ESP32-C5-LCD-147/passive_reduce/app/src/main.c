@@ -18,6 +18,7 @@
 #include <zephyr/dfu/flash_img.h>
 #include <zephyr/storage/flash_map.h>
 #include <zephyr/spinlock.h>
+#include <zephyr/sys/sys_heap.h>
 #include <zephyr/drivers/watchdog.h>
 #include <zephyr/task_wdt/task_wdt.h>
 #include <zephyr/logging/log_ctrl.h>
@@ -1892,21 +1893,42 @@ static void read_other_slot_version(uint8_t area_id, char *out, size_t out_len)
 	flash_area_close(fa);
 }
 
+extern struct k_heap _system_heap; /* the kernel heap, also used by the Wi-Fi driver */
+
+static void read_link_stats(int *rssi, uint32_t *heap_free, uint32_t *heap_low)
+{
+	struct sys_memory_stats heap = {0};
+	struct wifi_iface_status wifi = {0};
+
+	k_spinlock_key_t hk = k_spin_lock(&_system_heap.lock);
+	sys_heap_runtime_stats_get(&_system_heap.heap, &heap);
+	k_spin_unlock(&_system_heap.lock, hk);
+	net_mgmt(NET_REQUEST_WIFI_IFACE_STATUS, net_if_get_default(), &wifi, sizeof(wifi));
+
+	*rssi = wifi.rssi;
+	*heap_free = (uint32_t)heap.free_bytes;
+	*heap_low = (uint32_t)(heap.free_bytes + heap.allocated_bytes - heap.max_allocated_bytes);
+}
+
 static void send_build_info(int fd, bool confirmed)
 {
 	bool in_slot0 = boot_fetch_active_slot() == PARTITION_ID(slot0_partition);
 	char other[16];
-	char buf[384];
+	char buf[448];
+	int rssi;
+	uint32_t heap_free, heap_low;
 
+	read_link_stats(&rssi, &heap_free, &heap_low);
 	read_other_slot_version(in_slot0 ? PARTITION_ID(slot1_partition) : PARTITION_ID(slot0_partition),
 	                        other, sizeof(other));
 	int len = snprintf(buf, sizeof(buf),
 	                   "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
 	                   "Cache-Control: no-store\r\nConnection: close\r\n\r\n"
 	                   "{\"ver\":\"" APP_VERSION_STRING "\",\"built\":\"%s\",\"git\":\"%s\",\"slot\":%d,"
-	                   "\"confirmed\":%s,\"other\":\"%s\",\"up\":%u}\n",
+	                   "\"confirmed\":%s,\"other\":\"%s\",\"up\":%u,"
+	                   "\"rssi\":%d,\"heap_free\":%u,\"heap_low\":%u}\n",
 	                   build_time, build_git, in_slot0 ? 0 : 1, confirmed ? "true" : "false",
-	                   other, (uint32_t)(k_uptime_get() / 1000));
+	                   other, (uint32_t)(k_uptime_get() / 1000), rssi, heap_free, heap_low);
 	if (len > 0 && len < (int)sizeof(buf)) {
 		send_all(fd, buf, (size_t)len);
 	}
@@ -1934,7 +1956,16 @@ WIFI_NET_CHECK(CONFIG_APP_WIFI_SSID_4, CONFIG_APP_WIFI_PSK_4);
 WIFI_NET_CHECK(CONFIG_APP_WIFI_SSID_5, CONFIG_APP_WIFI_PSK_5);
 
 #define WIFI_NOT_SEEN INT8_MIN
-static volatile int8_t wifi_net_rssi[ARRAY_SIZE(wifi_nets)]; /* strongest AP in the last scan */
+/* 5 GHz is usually far less crowded, so it comes first unless its signal is weaker than this */
+#define WIFI_5G_MIN_RSSI (-75)
+enum { BAND_2G, BAND_5G, NUM_BANDS }; /* 5 GHz results only ever appear on the ESP32-C5 */
+
+/* Strongest AP of each saved network and band in the last scan */
+static struct {
+	int8_t rssi;
+	uint8_t channel;
+	uint8_t bssid[WIFI_MAC_ADDR_LEN];
+} wifi_seen[ARRAY_SIZE(wifi_nets)][NUM_BANDS];
 static volatile bool wifi_scan_done = false;
 static volatile bool wifi_connect_failed = false;
 
@@ -1960,11 +1991,14 @@ static void wifi_mgmt_handler(struct net_mgmt_event_callback *cb, uint64_t mgmt_
 {
 	if (mgmt_event == NET_EVENT_WIFI_SCAN_RESULT) {
 		const struct wifi_scan_result *ap = (const struct wifi_scan_result *)cb->info;
+		int band = (ap && ap->band == WIFI_FREQ_BAND_5_GHZ) ? BAND_5G : BAND_2G;
 		for (size_t i = 0; ap && i < ARRAY_SIZE(wifi_nets); i++) {
 			size_t len = strlen(wifi_nets[i].ssid);
 			if (len > 0 && len == ap->ssid_length && memcmp(wifi_nets[i].ssid, ap->ssid, len) == 0 &&
-			    ap->rssi > wifi_net_rssi[i]) {
-				wifi_net_rssi[i] = ap->rssi;
+			    ap->rssi > wifi_seen[i][band].rssi) {
+				wifi_seen[i][band].rssi = ap->rssi;
+				wifi_seen[i][band].channel = ap->channel;
+				memcpy(wifi_seen[i][band].bssid, ap->mac, WIFI_MAC_ADDR_LEN);
 			}
 		}
 	} else if (mgmt_event == NET_EVENT_WIFI_SCAN_DONE) {
@@ -2004,7 +2038,7 @@ static void ipv4_mgmt_handler(struct net_mgmt_event_callback *cb, uint64_t mgmt_
 	}
 }
 
-static int wifi_connect_to(struct net_if *iface, int idx)
+static int wifi_connect_to(struct net_if *iface, int idx, int band)
 {
 	struct wifi_connect_req_params params = {0};
 	params.ssid = wifi_nets[idx].ssid;
@@ -2015,6 +2049,13 @@ static int wifi_connect_to(struct net_if *iface, int idx)
 	params.channel = WIFI_CHANNEL_ANY;
 	params.band = WIFI_FREQ_BAND_UNKNOWN;
 	params.mfp = WIFI_MFP_OPTIONAL;
+	/* The driver picks an AP by name only. Where 5 GHz is involved, name the exact AP,
+	 * otherwise it could join the other band of the same network.
+	 */
+	if (wifi_seen[idx][BAND_5G].rssi != WIFI_NOT_SEEN) {
+		params.channel = wifi_seen[idx][band].channel;
+		memcpy(params.bssid, wifi_seen[idx][band].bssid, WIFI_MAC_ADDR_LEN);
+	}
 
 	return net_mgmt(NET_REQUEST_WIFI_CONNECT, iface, &params, sizeof(params));
 }
@@ -2025,21 +2066,38 @@ static int wifi_connect_to(struct net_if *iface, int idx)
 #define WIFI_RESCAN_DELAY_MS    5000
 #define WIFI_NEXT_DELAY_MS      500 /* lets late events of the previous attempt drain */
 
-/* Fills order[] with the saved networks: those in range, strongest first, then the
- * rest in saved order, since a hidden network never shows up in a scan by name.
+typedef struct {
+	uint8_t net;
+	uint8_t band;
+} wifi_choice_t;
+
+static int wifi_score(wifi_choice_t c)
+{
+	int rssi = wifi_seen[c.net][c.band].rssi;
+	return (c.band == BAND_5G && rssi >= WIFI_5G_MIN_RSSI) ? rssi + 200 : rssi;
+}
+
+/* Fills order[] with what to try: usable 5 GHz first, then by signal strength. A saved
+ * network that was not seen goes last, since a hidden one never shows up in a scan by name.
  */
-static int wifi_rank_networks(uint8_t *order)
+static int wifi_rank_networks(wifi_choice_t *order)
 {
 	int n = 0;
 
 	for (size_t i = 0; i < ARRAY_SIZE(wifi_nets); i++) {
 		if (wifi_nets[i].ssid[0] == '\0') continue;
-		int pos = n++;
-		while (pos > 0 && wifi_net_rssi[order[pos - 1]] < wifi_net_rssi[i]) {
-			order[pos] = order[pos - 1];
-			pos--;
+		for (int band = 0; band < NUM_BANDS; band++) {
+			bool seen = wifi_seen[i][band].rssi != WIFI_NOT_SEEN;
+			bool hidden = band == BAND_2G && wifi_seen[i][BAND_5G].rssi == WIFI_NOT_SEEN;
+			if (!seen && !hidden) continue;
+			wifi_choice_t c = { .net = (uint8_t)i, .band = (uint8_t)band };
+			int pos = n++;
+			while (pos > 0 && wifi_score(order[pos - 1]) < wifi_score(c)) {
+				order[pos] = order[pos - 1];
+				pos--;
+			}
+			order[pos] = c;
 		}
-		order[pos] = (uint8_t)i;
 	}
 	return n;
 }
@@ -2048,7 +2106,7 @@ static int wifi_rank_networks(uint8_t *order)
 static void wifi_manage(void)
 {
 	static enum { W_IDLE, W_SCANNING, W_NEXT, W_CONNECTING, W_UP } state = W_IDLE;
-	static uint8_t order[ARRAY_SIZE(wifi_nets)];
+	static wifi_choice_t order[ARRAY_SIZE(wifi_nets) * NUM_BANDS];
 	static int count, pos;
 	static int64_t deadline; /* W_IDLE and W_NEXT: when to go on. Others: when to give up */
 	struct net_if *iface = net_if_get_default();
@@ -2060,7 +2118,8 @@ static void wifi_manage(void)
 	case W_IDLE:
 		if (now < deadline) break;
 		for (size_t i = 0; i < ARRAY_SIZE(wifi_nets); i++) {
-			wifi_net_rssi[i] = WIFI_NOT_SEEN;
+			wifi_seen[i][BAND_2G].rssi = WIFI_NOT_SEEN;
+			wifi_seen[i][BAND_5G].rssi = WIFI_NOT_SEEN;
 		}
 		wifi_scan_done = false;
 		if (net_mgmt(NET_REQUEST_WIFI_SCAN, iface, NULL, 0) != 0) {
@@ -2084,14 +2143,15 @@ static void wifi_manage(void)
 			state = W_IDLE;
 			break;
 		}
-		int idx = order[pos++];
-		if (wifi_net_rssi[idx] == WIFI_NOT_SEEN) {
-			printk("[Wi-Fi] Trying \"%s\" (not seen in scan)\n", wifi_nets[idx].ssid);
+		wifi_choice_t c = order[pos++];
+		if (wifi_seen[c.net][c.band].rssi == WIFI_NOT_SEEN) {
+			printk("[Wi-Fi] Trying \"%s\" (not seen in scan)\n", wifi_nets[c.net].ssid);
 		} else {
-			printk("[Wi-Fi] Trying \"%s\" (%d dBm)\n", wifi_nets[idx].ssid, wifi_net_rssi[idx]);
+			printk("[Wi-Fi] Trying \"%s\" on %s GHz (%d dBm)\n", wifi_nets[c.net].ssid,
+			       (c.band == BAND_5G) ? "5" : "2.4", wifi_seen[c.net][c.band].rssi);
 		}
 		wifi_connect_failed = false;
-		if (wifi_connect_to(iface, idx) != 0) {
+		if (wifi_connect_to(iface, c.net, c.band) != 0) {
 			wifi_connect_failed = true;
 		}
 		deadline = now + WIFI_CONNECT_TIMEOUT_MS;
@@ -2227,16 +2287,23 @@ static void dl_send_file(void)
 	            "Cache-Control: no-store\r\nConnection: close\r\n\r\n", (uint32_t)left, dl_name);
 	int64_t start_ms = k_uptime_get();
 	bool ok = dl_send(dl_buf, len);
+	int64_t card_ticks = 0;
 	while (ok && left > 0) {
+		int64_t t0 = k_uptime_ticks();
 		ssize_t n = fs_read(&f, dl_buf, MIN(left, sizeof(dl_buf)));
+		card_ticks += k_uptime_ticks() - t0;
 		ok = n > 0 && dl_send(dl_buf, (size_t)n);
 		if (ok) left -= (size_t)n;
 	}
 	fs_close(&f);
 	uint32_t ms = (uint32_t)MAX(k_uptime_get() - start_ms, 1);
 	uint32_t sent = (uint32_t)(st.size - left);
-	printk("[Thread 6: Download] %s: %s, %u bytes in %u ms (%u kB/s)\n", dl_name,
-	       ok ? "done" : "FAILED", sent, ms, sent / ms);
+	int rssi;
+	uint32_t heap_free, heap_low;
+	read_link_stats(&rssi, &heap_free, &heap_low);
+	printk("[Thread 6: Download] %s: %s, %u bytes in %u ms (%u kB/s), card %u ms, %d dBm, heap low %u\n",
+	       dl_name, ok ? "done" : "FAILED", sent, ms, sent / ms,
+	       (uint32_t)k_ticks_to_ms_floor64(card_ticks), rssi, heap_low);
 }
 
 static void download_thread_fn(void *p1, void *p2, void *p3)
