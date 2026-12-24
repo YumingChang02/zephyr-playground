@@ -9,6 +9,12 @@
 
 typedef void (*ble_uart_rx_cb_t)(const uint8_t *data, size_t len);
 
+enum wuart_pin_ui_mode {
+	WUART_PIN_NONE = 0,
+	WUART_PIN_DISPLAY = 1,
+	WUART_PIN_ENTRY = 2,
+};
+
 struct ble_uart_status {
 	enum app_ble_role role;
 	bool connected;
@@ -23,6 +29,9 @@ struct ble_uart_status {
 	uint8_t fec_tier;
 	uint8_t fec_n;
 	uint8_t retry_pct;
+	uint32_t rxq_drops; /* ESP-NOW frames lost to a full receive queue */
+	enum wuart_pin_ui_mode pin_mode;
+	uint32_t display_pin;
 };
 
 /**
@@ -57,7 +66,7 @@ void ble_uart_get_status(struct ble_uart_status *out);
 size_t ble_uart_max_payload(void);
 
 /**
- * @brief Set the active ARQ in-flight TX window size (1..8 packets).
+ * @brief Set the active ARQ in-flight TX window size (1..12 packets).
  */
 int ble_uart_set_tx_win(uint8_t win);
 
@@ -85,5 +94,15 @@ void ble_uart_get_pkt_counts(uint32_t *tx_pkts, uint32_t *retx_pkts);
  * @brief Periodically adapt BLE FEC and packet-size tier using fast (tighten) and slow (recover) EMA loss.
  */
 void ble_uart_adapt_step(uint8_t fast_loss_pct, uint8_t slow_loss_pct);
+
+/**
+ * @brief Submit 6-digit passkey during BLE pairing entry.
+ */
+int ble_uart_submit_passkey(uint32_t passkey);
+
+/**
+ * @brief Cancel active BLE passkey entry.
+ */
+void ble_uart_cancel_passkey(void);
 
 #endif /* BLE_UART_H_ */

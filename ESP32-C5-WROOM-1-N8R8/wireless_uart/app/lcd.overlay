@@ -1,0 +1,101 @@
+/*
+ * Optional 240x136 ST7789 LCD and 3-way switch, wired to a bare module.
+ * Same panel and UI as the ESP32-S3-GEEK. The pins avoid strapping (2, 3, 7,
+ * 25-28), USB (13, 14) and bridged UART (23, 24) pins; change them to match your
+ * wiring. The ROM boot message on GPIO11 only flickers the backlight at reset.
+ */
+#include <zephyr/dt-bindings/display/panel.h>
+#include <zephyr/dt-bindings/mipi_dbi/mipi_dbi.h>
+
+/ {
+	chosen {
+		zephyr,display = &st7789v;
+	};
+
+	aliases {
+		lcd-bl = &lcd_bl;
+		sw-left = &sw_left_node;
+		sw-right = &sw_right_node;
+		sw-push = &sw_push_node;
+	};
+
+	nav_keys {
+		compatible = "gpio-keys";
+		sw_left_node: sw_left {
+			gpios = <&gpio0 0 (GPIO_PULL_UP | GPIO_ACTIVE_LOW)>;
+			label = "3-Way Switch Left";
+		};
+		sw_right_node: sw_right {
+			gpios = <&gpio0 1 (GPIO_PULL_UP | GPIO_ACTIVE_LOW)>;
+			label = "3-Way Switch Right";
+		};
+		sw_push_node: sw_push {
+			gpios = <&gpio0 4 (GPIO_PULL_UP | GPIO_ACTIVE_LOW)>;
+			label = "3-Way Switch Push";
+		};
+	};
+
+	lcd_backlight {
+		compatible = "gpio-leds";
+		lcd_bl: lcd_bl_0 {
+			gpios = <&gpio0 11 GPIO_ACTIVE_HIGH>;
+			label = "LCD Backlight Control";
+		};
+	};
+
+	mipi_dbi {
+		compatible = "zephyr,mipi-dbi-spi";
+		spi-dev = <&spi2>;
+		dc-gpios = <&gpio0 5 GPIO_ACTIVE_HIGH>;
+		reset-gpios = <&gpio0 9 GPIO_ACTIVE_LOW>;
+		write-only;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		st7789v: st7789v@0 {
+			compatible = "sitronix,st7789v";
+			reg = <0>;
+			mipi-max-frequency = <DT_FREQ_M(10)>;
+			mipi-mode = "MIPI_DBI_MODE_SPI_4WIRE";
+			width = <240>;
+			height = <136>;
+			x-offset = <40>;
+			y-offset = <52>;
+			vcom = <0x19>;
+			gctrl = <0x35>;
+			vrhs = <0x12>;
+			vdvs = <0x20>;
+			mdac = <0x70>;
+			lcm = <0x2c>;
+			pixel-format = <PANEL_PIXEL_FORMAT_RGB_565>;
+			gamma = <0x01>;
+			porch-param = [0c 0c 00 33 33];
+			cmd2en-param = [5a 69 02 01];
+			pwctrl1-param = [a4 a1];
+			pvgam-param = [d0 04 0d 11 13 2b 3f 54 4c 18 0d 0b 1f 23];
+			nvgam-param = [d0 04 0c 11 13 2c 3f 44 51 2f 1f 1f 20 23];
+			ram-param = [00 f0];
+			rgb-param = [cd 08 14];
+		};
+	};
+};
+
+&pinctrl {
+	spim2_lcd: spim2_lcd {
+		group1 {
+			pinmux = <SPIM2_SCLK_GPIO6>,
+				 <SPIM2_CSEL_GPIO10>;
+		};
+
+		group2 {
+			pinmux = <SPIM2_MOSI_GPIO8>;
+			output-low;
+		};
+	};
+};
+
+&spi2 {
+	status = "okay";
+	pinctrl-0 = <&spim2_lcd>;
+	pinctrl-names = "default";
+};

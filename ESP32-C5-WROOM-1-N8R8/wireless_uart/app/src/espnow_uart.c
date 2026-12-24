@@ -1,0 +1,1038 @@
+#include "espnow_uart.h"
+#include "app_mem.h"
+#include "wuart_arq.h"
+#include "wuart_pake.h"
+
+#include <esp_now.h>
+#include <esp_wifi.h>
+#include <stdio.h>
+#include <string.h>
+#include <zephyr/kernel.h>
+#include <zephyr/logging/log.h>
+#include <zephyr/net/net_if.h>
+#include <zephyr/sys/atomic.h>
+#include <zephyr/sys/byteorder.h>
+
+LOG_MODULE_REGISTER(espnow_uart, LOG_LEVEL_INF);
+
+/* 0x04/0x05 were the pre-session handshake; new IDs keep old firmware from half-pairing */
+#define ENOW_PKT_HELLO 0x14U
+#define ENOW_PKT_HELLO_ACK 0x15U
+#define ENOW_PKT_SYNC 0x16U
+#define ENOW_PKT_PAKE 0x17U
+#define ENOW_PKT_MAX ESP_NOW_MAX_DATA_LEN /* 250 B */
+#define ENOW_RETX_TIMEOUT_MS 60U
+#define ENOW_RX_QUEUE_LEN 32
+
+#define ENOW_HELLO_FLAG_PIN_REQ 0x01U
+#define ENOW_SYNC_FLAG_REPLY 0x01U
+
+#define ENOW_BEACON_MS 500U
+#define ENOW_SYNC_FAST_MS 200U
+#define ENOW_SYNC_SLOW_MS 1000U
+#define ENOW_SYNC_FAST_TRIES 25U
+#define ENOW_PENDING_STALE_MS 3000
+#define ENOW_PAKE_RETRY_MS 1000U
+#define ENOW_PAKE_MAX_TRIES 12U
+#define ENOW_PAKE_TIMEOUT_MS 15000U
+
+#define ENOW_PAKE_STEP_R1A 1U
+#define ENOW_PAKE_STEP_R1B 2U
+#define ENOW_PAKE_STEP_R2 3U
+#define ENOW_PAKE_STEP_CONFIRM 4U
+#define ENOW_PAKE_STEP_FAIL 0xFFU
+
+struct enow_hello_payload {
+	uint8_t role;
+	uint8_t flags;
+	char name[32];
+} __packed;
+
+/*
+ * Session handshake. Each side picks a random session ID whenever its ARQ state
+ * restarts and the link only opens once both sides have echoed the other's ID,
+ * so sequence numbers always restart together.
+ */
+struct enow_sync_payload {
+	uint32_t sid;
+	uint32_t echo;
+	uint8_t flags;
+} __packed;
+
+/* Lock-step PIN key exchange: Central sends a step, Peripheral answers the same step */
+struct enow_pake_payload {
+	uint8_t dst[ESP_NOW_ETH_ALEN];
+	uint32_t session;
+	uint8_t from_central;
+	uint8_t step;
+	uint8_t data[WUART_PAKE_SHARE_SIZE];
+} __packed;
+
+struct enow_rx_msg {
+	uint8_t src_addr[ESP_NOW_ETH_ALEN];
+	uint16_t len;
+	uint8_t data[ENOW_PKT_MAX];
+};
+
+enum {
+	CMD_PAIR = 0,
+	CMD_CLEAR,
+	CMD_PASSKEY,
+	CMD_CANCEL,
+};
+
+static const uint8_t bcast_mac[ESP_NOW_ETH_ALEN] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+
+static APP_PSRAM_BSS struct enow_rx_msg enow_rx_buf[ENOW_RX_QUEUE_LEN];
+static struct k_msgq enow_rx_msgq;
+static atomic_t rxq_drops;
+
+/*
+ * All link and pairing state below is owned by enow_wq. Other threads only read
+ * snapshots or post commands. The queue is preemptible so that the UART drain
+ * thread keeps running during the (slow) pairing crypto.
+ */
+#define ENOW_WQ_PRIO K_PRIO_PREEMPT(0)
+static struct k_work_q enow_wq;
+static K_THREAD_STACK_DEFINE(enow_wq_stack, 8192);
+
+static enum app_ble_role active_role;
+static char local_name[32];
+static ble_uart_rx_cb_t app_rx_cb;
+static uint8_t own_mac[ESP_NOW_ETH_ALEN];
+static uint8_t active_channel = 1U;
+
+static bool peer_known; /* bonded: peer_mac is valid */
+static bool peer_ready; /* session agreed: data may flow */
+static uint8_t peer_mac[ESP_NOW_ETH_ALEN];
+static uint32_t local_sid;
+static uint32_t peer_sid;
+static uint32_t sync_tries;
+
+static bool pairing_open;
+static enum wuart_pin_ui_mode pin_mode;
+static uint32_t display_pin;
+
+/* Central: Peripheral waiting for a PIN to be typed */
+static bool has_pending_peer;
+static bool prompt_suppressed;
+static uint8_t pending_mac[ESP_NOW_ETH_ALEN];
+static int64_t pending_seen_ms;
+
+/* PIN key exchange in progress (one at a time) */
+static struct {
+	bool active;
+	bool guess_spent; /* peer has seen enough to test one PIN guess */
+	uint8_t mac[ESP_NOW_ETH_ALEN];
+	uint32_t session;
+	uint8_t step;
+	uint8_t tries;
+	uint8_t own_r1b[WUART_PAKE_SHARE_SIZE];
+	uint8_t peer_r1a[WUART_PAKE_SHARE_SIZE];
+	struct wuart_pake_result res;
+	struct enow_pake_payload last_tx;
+} pk;
+
+static atomic_t cmd_flags;
+static atomic_t cmd_passkey;
+
+static struct k_work_delayable beacon_work;
+static struct k_work_delayable sync_work;
+static struct k_work_delayable pairing_timeout_work;
+static struct k_work_delayable pake_work;
+static struct k_work rx_work;
+static struct k_work cmd_work;
+
+static void link_start(void);
+
+static void enow_schedule(struct k_work_delayable *dwork, k_timeout_t delay)
+{
+	k_work_reschedule_for_queue(&enow_wq, dwork, delay);
+}
+
+static int enow_raw_send_mac(const uint8_t *dst_mac, const uint8_t *data, size_t len)
+{
+	esp_err_t err = esp_now_send(dst_mac, data, len);
+
+	if (err == ESP_OK) {
+		return 0;
+	}
+	if (err == ESP_ERR_ESPNOW_NO_MEM) {
+		return -ENOMEM;
+	}
+	if (err == ESP_ERR_ESPNOW_NOT_FOUND || err == ESP_ERR_ESPNOW_NOT_INIT) {
+		return -ENOTCONN;
+	}
+	return -EIO;
+}
+
+static int enow_arq_raw_send(const uint8_t *data, size_t len)
+{
+	if (!peer_ready) {
+		return -ENOTCONN;
+	}
+	return enow_raw_send_mac(peer_mac, data, len);
+}
+
+static bool enow_arq_is_ready(void)
+{
+	return peer_ready;
+}
+
+static size_t enow_arq_max_raw_frame(void)
+{
+	return ENOW_PKT_MAX;
+}
+
+static uint32_t enow_arq_retx_timeout_ms(void)
+{
+	return ENOW_RETX_TIMEOUT_MS;
+}
+
+static void enow_arq_on_give_up(void)
+{
+	link_start();
+}
+
+static void enow_arq_on_rx_data(const uint8_t *data, size_t len)
+{
+	if (app_rx_cb) {
+		app_rx_cb(data, len);
+	}
+}
+
+static void add_or_update_peer(const uint8_t *mac, const uint8_t *lmk, bool encrypt)
+{
+	esp_now_peer_info_t peer = {0};
+
+	memcpy(peer.peer_addr, mac, ESP_NOW_ETH_ALEN);
+	peer.channel = 0;
+	peer.ifidx = WIFI_IF_STA;
+	peer.encrypt = encrypt;
+	if (encrypt && lmk) {
+		memcpy(peer.lmk, lmk, ESP_NOW_KEY_LEN);
+	}
+
+	if (esp_now_is_peer_exist(mac)) {
+		esp_now_mod_peer(&peer);
+	} else {
+		esp_err_t err = esp_now_add_peer(&peer);
+
+		if (err != ESP_OK) {
+			LOG_WRN("esp_now_add_peer failed: %d", err);
+			return;
+		}
+	}
+
+	if (memcmp(mac, bcast_mac, ESP_NOW_ETH_ALEN) != 0) {
+		esp_now_rate_config_t rate_cfg = {
+			.phymode = WIFI_PHY_MODE_11B,
+			.rate = WIFI_PHY_RATE_2M_S,
+			.ersu = false,
+			.dcm = false,
+		};
+		esp_err_t rerr = esp_now_set_peer_rate_config(mac, &rate_cfg);
+
+		if (rerr != ESP_OK) {
+			LOG_WRN("esp_now_set_peer_rate_config(2M) failed: %d", rerr);
+		} else {
+			LOG_INF("ESP-NOW peer rate set to 2 Mbps (encrypt=%s)",
+				encrypt ? "CCMP" : "none");
+		}
+	}
+}
+
+static uint32_t rand32(void)
+{
+	uint32_t val = 0U;
+
+	if (wuart_pake_rand32(&val) != 0) {
+		LOG_ERR("RNG failure");
+	}
+	return val;
+}
+
+static void send_ctrl(const uint8_t *dst_mac, uint8_t type, const void *payload, size_t len)
+{
+	uint8_t pkt[ENOW_PKT_MAX];
+	size_t plen = wuart_arq_build_pkt(pkt, type, 0, 0, payload, len);
+
+	(void)enow_raw_send_mac(dst_mac, pkt, plen);
+}
+
+static void send_hello(const uint8_t *dst_mac, uint8_t type)
+{
+	struct enow_hello_payload hp = {
+		.role = (uint8_t)active_role,
+		.flags = (pin_mode == WUART_PIN_DISPLAY) ? ENOW_HELLO_FLAG_PIN_REQ : 0U,
+	};
+
+	strncpy(hp.name, local_name, sizeof(hp.name) - 1);
+	send_ctrl(dst_mac, type, &hp, sizeof(hp));
+}
+
+static void beacon_work_handler(struct k_work *work)
+{
+	ARG_UNUSED(work);
+
+	if (!peer_known || pairing_open) {
+		send_hello(bcast_mac, ENOW_PKT_HELLO);
+		enow_schedule(&beacon_work, K_MSEC(ENOW_BEACON_MS));
+	}
+}
+
+/* ---- Session handshake ---- */
+
+static void new_local_sid(void)
+{
+	uint32_t sid;
+
+	do {
+		sid = rand32();
+		if (sid == 0U) {
+			sid = k_cycle_get_32() | 1U;
+		}
+	} while (sid == local_sid);
+	local_sid = sid;
+}
+
+static void send_sync(bool want_reply)
+{
+	struct enow_sync_payload sp = {
+		.sid = local_sid,
+		.echo = peer_sid,
+		.flags = want_reply ? ENOW_SYNC_FLAG_REPLY : 0U,
+	};
+
+	send_ctrl(peer_mac, ENOW_PKT_SYNC, &sp, sizeof(sp));
+}
+
+/* Close the link, restart ARQ numbering and negotiate a new session with peer_mac */
+static void link_start(void)
+{
+	peer_ready = false;
+	wuart_arq_reset();
+	new_local_sid();
+	peer_sid = 0U;
+	sync_tries = 0U;
+	enow_schedule(&sync_work, K_NO_WAIT);
+}
+
+static void sync_work_handler(struct k_work *work)
+{
+	ARG_UNUSED(work);
+
+	if (!peer_known || peer_ready) {
+		return;
+	}
+	send_sync(true);
+	if (sync_tries < ENOW_SYNC_FAST_TRIES) {
+		sync_tries++;
+		enow_schedule(&sync_work, K_MSEC(ENOW_SYNC_FAST_MS));
+	} else {
+		enow_schedule(&sync_work, K_MSEC(ENOW_SYNC_SLOW_MS));
+	}
+}
+
+static void handle_sync(const uint8_t *src, const struct enow_sync_payload *sp)
+{
+	if (!peer_known || memcmp(src, peer_mac, ESP_NOW_ETH_ALEN) != 0 || sp->sid == 0U) {
+		return;
+	}
+
+	if (sp->sid != peer_sid) {
+		if (peer_ready) {
+			LOG_INF("ESP-NOW peer restarted its session; resyncing");
+			link_start();
+		}
+		peer_sid = sp->sid;
+	}
+
+	bool opened = !peer_ready && sp->echo == local_sid;
+
+	/* Answer before opening the link so the peer opens ahead of our first DATA */
+	if (opened || (sp->flags & ENOW_SYNC_FLAG_REPLY)) {
+		send_sync(!opened && !peer_ready);
+	}
+	if (opened) {
+		k_work_cancel_delayable(&sync_work);
+		peer_ready = true;
+		LOG_INF("ESP-NOW link ready");
+		wuart_arq_on_ready();
+	}
+}
+
+/* ---- Bonding ---- */
+
+static void close_pairing(void)
+{
+	pairing_open = false;
+	has_pending_peer = false;
+	pin_mode = WUART_PIN_NONE;
+	display_pin = 0;
+	k_work_cancel_delayable(&pairing_timeout_work);
+}
+
+static void adopt_peer(const uint8_t *mac, const uint8_t *lmk)
+{
+	bool encrypted = (lmk != NULL);
+
+	peer_ready = false;
+	if (peer_known && memcmp(peer_mac, mac, ESP_NOW_ETH_ALEN) != 0) {
+		esp_now_del_peer(peer_mac);
+	}
+	memcpy(peer_mac, mac, ESP_NOW_ETH_ALEN);
+	add_or_update_peer(peer_mac, lmk, encrypted);
+	peer_known = true;
+	close_pairing();
+
+	int err = app_config_save_enow_bond(peer_mac, lmk, encrypted);
+
+	if (err) {
+		LOG_ERR("Saving ESP-NOW bond failed: %d", err);
+	}
+	LOG_INF("ESP-NOW paired with %02X:%02X:%02X:%02X:%02X:%02X (enc=%s)",
+		peer_mac[0], peer_mac[1], peer_mac[2],
+		peer_mac[3], peer_mac[4], peer_mac[5], encrypted ? "CCMP" : "none");
+	link_start();
+}
+
+static void show_new_pin(void)
+{
+	display_pin = rand32() % 1000000U;
+	pin_mode = WUART_PIN_DISPLAY;
+	LOG_INF("ESP-NOW Pairing PIN: %06u", display_pin);
+}
+
+static void pairing_timeout_handler(struct k_work *work)
+{
+	ARG_UNUSED(work);
+	if (pairing_open) {
+		close_pairing();
+		LOG_INF("ESP-NOW pairing window closed");
+	}
+}
+
+/* ---- PIN key exchange (EC J-PAKE) ---- */
+
+/* Sent as broadcast: neither side has the other's key installed yet */
+static void pake_send(uint8_t step, const void *data, size_t len)
+{
+	memset(&pk.last_tx, 0, sizeof(pk.last_tx));
+	memcpy(pk.last_tx.dst, pk.mac, ESP_NOW_ETH_ALEN);
+	pk.last_tx.session = pk.session;
+	pk.last_tx.from_central = (active_role == APP_BLE_ROLE_CENTRAL) ? 1U : 0U;
+	pk.last_tx.step = step;
+	if (len > 0U) {
+		memcpy(pk.last_tx.data, data, len);
+	}
+	send_ctrl(bcast_mac, ENOW_PKT_PAKE, &pk.last_tx, sizeof(pk.last_tx));
+}
+
+/* End the exchange; last_tx is kept so a lost final answer can be repeated */
+static void pake_end(void)
+{
+	pk.active = false;
+	k_work_cancel_delayable(&pake_work);
+	wuart_pake_abort();
+	memset(&pk.res, 0, sizeof(pk.res));
+}
+
+static void pake_fail(const char *why)
+{
+	bool spent = pk.guess_spent;
+
+	LOG_WRN("ESP-NOW pairing failed: %s", why);
+	pake_end();
+	if (active_role == APP_BLE_ROLE_PERIPHERAL) {
+		/* A PIN is good for one guess only */
+		if (spent && pin_mode == WUART_PIN_DISPLAY) {
+			show_new_pin();
+		}
+	} else {
+		has_pending_peer = false; /* prompt again on the next HELLO */
+	}
+}
+
+static void pake_work_handler(struct k_work *work)
+{
+	ARG_UNUSED(work);
+
+	if (!pk.active) {
+		return;
+	}
+	if (active_role == APP_BLE_ROLE_PERIPHERAL || pk.tries >= ENOW_PAKE_MAX_TRIES) {
+		pake_fail("peer stopped responding");
+		return;
+	}
+	pk.tries++;
+	send_ctrl(bcast_mac, ENOW_PKT_PAKE, &pk.last_tx, sizeof(pk.last_tx));
+	enow_schedule(&pake_work, K_MSEC(ENOW_PAKE_RETRY_MS));
+}
+
+static void pake_central_step(uint8_t step, const void *data, size_t len)
+{
+	pk.step = step;
+	pk.tries = 0U;
+	pake_send(step, data, len);
+	enow_schedule(&pake_work, K_MSEC(ENOW_PAKE_RETRY_MS));
+}
+
+static void pake_central_start(uint32_t pin)
+{
+	uint8_t r1a[WUART_PAKE_SHARE_SIZE];
+
+	if (active_role != APP_BLE_ROLE_CENTRAL || !has_pending_peer || pk.active) {
+		return;
+	}
+	pin_mode = WUART_PIN_NONE;
+	memcpy(pk.mac, pending_mac, ESP_NOW_ETH_ALEN);
+	pk.session = rand32();
+	pk.guess_spent = false;
+	pk.active = true;
+	if (wuart_pake_start(true, pin, r1a, pk.own_r1b) != 0) {
+		pake_fail("crypto error");
+		return;
+	}
+	LOG_INF("ESP-NOW PIN submitted, verifying...");
+	pake_central_step(ENOW_PAKE_STEP_R1A, r1a, sizeof(r1a));
+}
+
+static void pake_central_rx(const struct enow_pake_payload *pp)
+{
+	uint8_t r2[WUART_PAKE_SHARE_SIZE];
+
+	if (!pk.active) {
+		return;
+	}
+	if (pp->step == ENOW_PAKE_STEP_FAIL) {
+		pake_fail("wrong PIN");
+		return;
+	}
+	if (pp->step != pk.step) {
+		return; /* answer to a repeated earlier step */
+	}
+
+	switch (pp->step) {
+	case ENOW_PAKE_STEP_R1A:
+		memcpy(pk.peer_r1a, pp->data, sizeof(pk.peer_r1a));
+		pake_central_step(ENOW_PAKE_STEP_R1B, pk.own_r1b, sizeof(pk.own_r1b));
+		break;
+	case ENOW_PAKE_STEP_R1B:
+		if (wuart_pake_round2(pk.peer_r1a, pp->data, r2) != 0) {
+			pake_fail("invalid key share");
+			return;
+		}
+		pake_central_step(ENOW_PAKE_STEP_R2, r2, sizeof(r2));
+		break;
+	case ENOW_PAKE_STEP_R2:
+		if (wuart_pake_finish(pp->data, own_mac, pk.mac, pk.session, &pk.res) != 0) {
+			pake_fail("invalid key share");
+			return;
+		}
+		pake_central_step(ENOW_PAKE_STEP_CONFIRM, pk.res.tag_client,
+				  sizeof(pk.res.tag_client));
+		break;
+	case ENOW_PAKE_STEP_CONFIRM:
+		if (!wuart_pake_tag_equal(pp->data, pk.res.tag_server)) {
+			pake_fail("peer could not prove the PIN");
+			return;
+		}
+		adopt_peer(pk.mac, pk.res.lmk);
+		pake_end();
+		break;
+	default:
+		break;
+	}
+}
+
+static void pake_peripheral_rx(const uint8_t *src, const struct enow_pake_payload *pp)
+{
+	uint8_t out[WUART_PAKE_SHARE_SIZE];
+	bool same = pk.session == pp->session && memcmp(pk.mac, src, ESP_NOW_ETH_ALEN) == 0;
+
+	if (same && pk.step != 0U && pp->step == pk.step) {
+		/* Our answer was lost; also covers the final one after completion */
+		send_ctrl(bcast_mac, ENOW_PKT_PAKE, &pk.last_tx, sizeof(pk.last_tx));
+		return;
+	}
+
+	if (pp->step == ENOW_PAKE_STEP_R1A) {
+		if (pk.active || same || pin_mode != WUART_PIN_DISPLAY) {
+			return;
+		}
+		memcpy(pk.mac, src, ESP_NOW_ETH_ALEN);
+		pk.session = pp->session;
+		pk.step = 0U;
+		pk.guess_spent = false;
+		pk.active = true;
+		memcpy(pk.peer_r1a, pp->data, sizeof(pk.peer_r1a));
+		if (wuart_pake_start(false, display_pin, out, pk.own_r1b) != 0) {
+			pake_fail("crypto error");
+			return;
+		}
+		pake_send(pp->step, out, sizeof(out));
+	} else if (!pk.active || !same || pp->step != pk.step + 1U) {
+		return;
+	} else if (pp->step == ENOW_PAKE_STEP_R1B) {
+		uint8_t r2[WUART_PAKE_SHARE_SIZE];
+
+		if (wuart_pake_round2(pk.peer_r1a, pp->data, r2) != 0) {
+			pake_fail("invalid key share");
+			return;
+		}
+		pake_send(pp->step, pk.own_r1b, sizeof(pk.own_r1b));
+		memcpy(pk.own_r1b, r2, sizeof(r2)); /* r1b is done with; hold r2 for the next step */
+	} else if (pp->step == ENOW_PAKE_STEP_R2) {
+		if (wuart_pake_finish(pp->data, src, own_mac, pk.session, &pk.res) != 0) {
+			pake_fail("invalid key share");
+			return;
+		}
+		pk.guess_spent = true;
+		pake_send(pp->step, pk.own_r1b, sizeof(pk.own_r1b));
+	} else if (pp->step == ENOW_PAKE_STEP_CONFIRM) {
+		pk.step = pp->step;
+		if (!wuart_pake_tag_equal(pp->data, pk.res.tag_client)) {
+			pake_send(ENOW_PAKE_STEP_FAIL, NULL, 0);
+			pake_fail("wrong PIN");
+			return;
+		}
+		pake_send(pp->step, pk.res.tag_server, sizeof(pk.res.tag_server));
+		adopt_peer(pk.mac, pk.res.lmk);
+		pake_end();
+		return;
+	} else {
+		return;
+	}
+
+	pk.step = pp->step;
+	enow_schedule(&pake_work, K_MSEC(ENOW_PAKE_TIMEOUT_MS));
+}
+
+/* ---- Receive path ---- */
+
+static void handle_hello(const uint8_t *src, uint8_t type, const struct enow_hello_payload *hp)
+{
+	struct app_config_data cfg;
+	bool can_pair = !peer_known || pairing_open;
+	bool pin_req = (hp->flags & ENOW_HELLO_FLAG_PIN_REQ) != 0U;
+
+	if (hp->role == (uint8_t)active_role ||
+	    strncmp(hp->name, local_name, sizeof(hp->name)) != 0) {
+		return;
+	}
+
+	app_config_get(&cfg);
+	if (cfg.pin_required) {
+		int64_t now = k_uptime_get();
+
+		if (active_role != APP_BLE_ROLE_CENTRAL || type != ENOW_PKT_HELLO || !pin_req ||
+		    !can_pair || pk.active || prompt_suppressed) {
+			return;
+		}
+		if (has_pending_peer && memcmp(pending_mac, src, ESP_NOW_ETH_ALEN) != 0 &&
+		    now - pending_seen_ms < ENOW_PENDING_STALE_MS) {
+			return;
+		}
+		if (!has_pending_peer || memcmp(pending_mac, src, ESP_NOW_ETH_ALEN) != 0) {
+			LOG_INF("ESP-NOW peer found; enter the 6-digit PIN shown by the Peripheral");
+		}
+		memcpy(pending_mac, src, ESP_NOW_ETH_ALEN);
+		pending_seen_ms = now;
+		has_pending_peer = true;
+		pin_mode = WUART_PIN_ENTRY;
+		display_pin = 0;
+		return;
+	}
+
+	if (pin_req) {
+		return; /* peer insists on a PIN, we are not configured for one */
+	}
+	if (can_pair) {
+		if (peer_known && memcmp(peer_mac, src, ESP_NOW_ETH_ALEN) == 0) {
+			close_pairing(); /* already bonded to this one */
+		} else {
+			adopt_peer(src, NULL);
+		}
+	}
+	if (type == ENOW_PKT_HELLO && memcmp(peer_mac, src, ESP_NOW_ETH_ALEN) == 0) {
+		send_hello(peer_mac, ENOW_PKT_HELLO_ACK);
+	}
+}
+
+static void handle_rx_msg(const struct enow_rx_msg *msg)
+{
+	if (msg->len < WUART_HDR_SIZE || msg->data[0] != WUART_PKT_MAGIC) {
+		return;
+	}
+
+	uint8_t type = msg->data[1];
+
+	if (type < ENOW_PKT_HELLO || type > ENOW_PKT_PAKE) {
+		if (peer_ready && memcmp(msg->src_addr, peer_mac, ESP_NOW_ETH_ALEN) == 0) {
+			wuart_arq_on_rx_frame(msg->data, msg->len);
+		}
+		return;
+	}
+
+	const uint8_t *payload = msg->data + WUART_HDR_SIZE;
+	size_t len = msg->len - WUART_HDR_SIZE;
+
+	if (sys_get_le16(&msg->data[6]) !=
+	    wuart_arq_crc16(type, sys_get_le16(&msg->data[2]), sys_get_le16(&msg->data[4]),
+			    payload, len)) {
+		return;
+	}
+
+	if (type == ENOW_PKT_SYNC) {
+		if (len == sizeof(struct enow_sync_payload)) {
+			handle_sync(msg->src_addr, (const struct enow_sync_payload *)payload);
+		}
+	} else if (type == ENOW_PKT_PAKE) {
+		const struct enow_pake_payload *pp = (const struct enow_pake_payload *)payload;
+
+		if (len != sizeof(*pp) || memcmp(pp->dst, own_mac, ESP_NOW_ETH_ALEN) != 0) {
+			return;
+		}
+		if (active_role == APP_BLE_ROLE_PERIPHERAL && pp->from_central) {
+			pake_peripheral_rx(msg->src_addr, pp);
+		} else if (active_role == APP_BLE_ROLE_CENTRAL && !pp->from_central &&
+			   pp->session == pk.session &&
+			   memcmp(pk.mac, msg->src_addr, ESP_NOW_ETH_ALEN) == 0) {
+			pake_central_rx(pp);
+		}
+	} else if (len == sizeof(struct enow_hello_payload)) {
+		handle_hello(msg->src_addr, type, (const struct enow_hello_payload *)payload);
+	}
+}
+
+static void rx_work_handler(struct k_work *work)
+{
+	ARG_UNUSED(work);
+	struct enow_rx_msg msg;
+
+	while (k_msgq_get(&enow_rx_msgq, &msg, K_NO_WAIT) == 0) {
+		handle_rx_msg(&msg);
+	}
+}
+
+static void espnow_recv_cb(const esp_now_recv_info_t *info, const uint8_t *data, int len)
+{
+	if (!info || !info->src_addr || !data || len <= 0 || len > ENOW_PKT_MAX) {
+		return;
+	}
+
+	struct enow_rx_msg msg;
+
+	memcpy(msg.src_addr, info->src_addr, ESP_NOW_ETH_ALEN);
+	msg.len = (uint16_t)len;
+	memcpy(msg.data, data, (size_t)len);
+
+	if (k_msgq_put(&enow_rx_msgq, &msg, K_NO_WAIT) != 0) {
+		atomic_inc(&rxq_drops);
+	}
+	k_work_submit_to_queue(&enow_wq, &rx_work);
+}
+
+static void espnow_send_cb(const esp_now_send_info_t *tx_info, esp_now_send_status_t status)
+{
+	ARG_UNUSED(tx_info);
+	ARG_UNUSED(status);
+}
+
+/* ---- Commands from the shell, menu and buttons ---- */
+
+static void do_start_pairing(void)
+{
+	struct app_config_data cfg;
+
+	app_config_get(&cfg);
+	if (pk.active) {
+		pake_end();
+	}
+	pairing_open = true;
+	has_pending_peer = false;
+	prompt_suppressed = false;
+	if (cfg.pin_required && active_role == APP_BLE_ROLE_PERIPHERAL) {
+		show_new_pin();
+	} else {
+		pin_mode = WUART_PIN_NONE;
+		display_pin = 0;
+	}
+	enow_schedule(&pairing_timeout_work, K_SECONDS(CONFIG_APP_BLE_PAIRING_TIMEOUT_SEC));
+	enow_schedule(&beacon_work, K_NO_WAIT);
+	LOG_INF("ESP-NOW pairing window OPEN for %d seconds", CONFIG_APP_BLE_PAIRING_TIMEOUT_SEC);
+}
+
+static void do_clear_bonds(void)
+{
+	struct app_config_data cfg;
+
+	app_config_get(&cfg);
+	if (pk.active) {
+		pake_end();
+	}
+	if (peer_known) {
+		esp_now_del_peer(peer_mac);
+	}
+	peer_ready = false;
+	peer_known = false;
+	prompt_suppressed = false;
+	memset(peer_mac, 0, sizeof(peer_mac));
+	k_work_cancel_delayable(&sync_work);
+	close_pairing();
+	app_config_clear_enow_bond();
+	wuart_arq_reset();
+	if (cfg.pin_required && active_role == APP_BLE_ROLE_PERIPHERAL) {
+		show_new_pin();
+	}
+	enow_schedule(&beacon_work, K_NO_WAIT);
+	LOG_INF("ESP-NOW peer cleared; restarting discovery");
+}
+
+static void cmd_work_handler(struct k_work *work)
+{
+	ARG_UNUSED(work);
+
+	if (atomic_test_and_clear_bit(&cmd_flags, CMD_CLEAR)) {
+		do_clear_bonds();
+	}
+	if (atomic_test_and_clear_bit(&cmd_flags, CMD_PAIR)) {
+		do_start_pairing();
+	}
+	if (atomic_test_and_clear_bit(&cmd_flags, CMD_CANCEL)) {
+		has_pending_peer = false;
+		prompt_suppressed = true; /* until pairing is requested again */
+		if (pin_mode == WUART_PIN_ENTRY) {
+			pin_mode = WUART_PIN_NONE;
+		}
+	}
+	if (atomic_test_and_clear_bit(&cmd_flags, CMD_PASSKEY)) {
+		pake_central_start((uint32_t)atomic_get(&cmd_passkey));
+	}
+}
+
+static void post_cmd(int cmd)
+{
+	atomic_set_bit(&cmd_flags, cmd);
+	k_work_submit_to_queue(&enow_wq, &cmd_work);
+}
+
+int espnow_uart_init(enum app_ble_role role, const char *device_name, ble_uart_rx_cb_t rx_cb)
+{
+	(void)net_if_get_default();
+
+	active_role = role;
+	app_rx_cb = rx_cb;
+	strncpy(local_name, device_name ? device_name : "ESP32S3-WUART", sizeof(local_name) - 1);
+	local_name[sizeof(local_name) - 1] = '\0';
+
+	static const struct wuart_arq_ops ops = {
+		.raw_send = enow_arq_raw_send,
+		.is_ready = enow_arq_is_ready,
+		.max_raw_frame = enow_arq_max_raw_frame,
+		.retx_timeout_ms = enow_arq_retx_timeout_ms,
+		.on_give_up = enow_arq_on_give_up,
+		.on_rx_data = enow_arq_on_rx_data,
+		.tag = "ESP-NOW",
+		.wq = &enow_wq,
+	};
+
+	k_msgq_init(&enow_rx_msgq, (char *)enow_rx_buf, sizeof(enow_rx_buf[0]),
+		    ENOW_RX_QUEUE_LEN);
+
+	k_work_queue_init(&enow_wq);
+	k_work_queue_start(&enow_wq, enow_wq_stack, K_THREAD_STACK_SIZEOF(enow_wq_stack),
+			   ENOW_WQ_PRIO, NULL);
+	k_thread_name_set(k_work_queue_thread_get(&enow_wq), "espnow");
+
+	wuart_arq_init(&ops);
+
+	k_work_init(&rx_work, rx_work_handler);
+	k_work_init(&cmd_work, cmd_work_handler);
+	k_work_init_delayable(&sync_work, sync_work_handler);
+	k_work_init_delayable(&pake_work, pake_work_handler);
+	k_work_init_delayable(&beacon_work, beacon_work_handler);
+	k_work_init_delayable(&pairing_timeout_work, pairing_timeout_handler);
+
+	esp_err_t err = esp_wifi_set_mode(ESP32_WIFI_MODE_STA);
+
+	if (err != ESP_OK) {
+		LOG_ERR("esp_wifi_set_mode(STA) failed: %d", err);
+		return -EIO;
+	}
+
+	err = esp_wifi_start();
+	if (err != ESP_OK && err != ESP_ERR_WIFI_NOT_INIT) {
+		LOG_WRN("esp_wifi_start returned %d", err);
+	}
+	struct app_config_data cfg;
+
+	app_config_get(&cfg);
+	active_channel = (cfg.wifi_channel >= 1U && cfg.wifi_channel <= 13U)
+				 ? cfg.wifi_channel
+				 : 1U;
+
+	esp_wifi_set_ps(WIFI_PS_NONE);
+	esp_wifi_set_channel(active_channel, WIFI_SECOND_CHAN_NONE);
+
+	err = esp_now_init();
+	if (err != ESP_OK) {
+		LOG_ERR("esp_now_init failed: %d", err);
+		return -EIO;
+	}
+
+	esp_now_set_pmk((const uint8_t *)"WUART_ESPNOW_PMK");
+	add_or_update_peer(bcast_mac, NULL, false);
+	esp_wifi_get_mac(WIFI_IF_STA, own_mac);
+
+	uint8_t saved_mac[6];
+	uint8_t saved_lmk[16];
+	bool saved_enc = false;
+
+	if (app_config_get_enow_bond(saved_mac, saved_lmk, &saved_enc) &&
+	    (!cfg.pin_required || saved_enc)) {
+		memcpy(peer_mac, saved_mac, ESP_NOW_ETH_ALEN);
+		add_or_update_peer(peer_mac, saved_enc ? saved_lmk : NULL, saved_enc);
+		peer_known = true;
+		LOG_INF("ESP-NOW restored bonded peer %02X:%02X:%02X:%02X:%02X:%02X (enc=%s)",
+			peer_mac[0], peer_mac[1], peer_mac[2],
+			peer_mac[3], peer_mac[4], peer_mac[5],
+			saved_enc ? "CCMP" : "none");
+	} else if (cfg.pin_required && active_role == APP_BLE_ROLE_PERIPHERAL) {
+		show_new_pin();
+	}
+
+	LOG_INF("ESP-NOW initialized (%s, ch=%u, MAC=%02X:%02X:%02X:%02X:%02X:%02X, name=%s)",
+		role == APP_BLE_ROLE_CENTRAL ? "Central" : "Peripheral", active_channel,
+		own_mac[0], own_mac[1], own_mac[2], own_mac[3], own_mac[4], own_mac[5],
+		local_name);
+
+	if (peer_known) {
+		link_start();
+	}
+	esp_now_register_recv_cb(espnow_recv_cb);
+	esp_now_register_send_cb(espnow_send_cb);
+	enow_schedule(&beacon_work, K_MSEC(100));
+	return 0;
+}
+
+int espnow_uart_send(const uint8_t *data, size_t len)
+{
+	return wuart_arq_send(data, len);
+}
+
+size_t espnow_uart_max_payload(void)
+{
+	return wuart_arq_max_payload();
+}
+
+void espnow_uart_start_pairing(void)
+{
+	post_cmd(CMD_PAIR);
+}
+
+int espnow_uart_clear_bonds(void)
+{
+	post_cmd(CMD_CLEAR);
+	return 0;
+}
+
+void espnow_uart_get_status(struct ble_uart_status *out)
+{
+	if (!out) {
+		return;
+	}
+
+	memset(out, 0, sizeof(*out));
+	out->role = active_role;
+	out->connected = peer_ready;
+	out->ready = peer_ready;
+	out->pairing_open = pairing_open;
+	out->pin_mode = pin_mode;
+	out->display_pin = display_pin;
+	out->has_bond = peer_known;
+	out->rxq_drops = (uint32_t)atomic_get(&rxq_drops);
+	out->mtu = ENOW_PKT_MAX;
+	wuart_arq_fill_status(&out->pkt_tier, &out->pkt_size,
+			      &out->fec_tier, &out->fec_n, &out->retry_pct);
+
+	if (peer_known) {
+		snprintf(out->peer_addr, sizeof(out->peer_addr),
+			 "%02X:%02X:%02X:%02X:%02X:%02X",
+			 peer_mac[0], peer_mac[1], peer_mac[2],
+			 peer_mac[3], peer_mac[4], peer_mac[5]);
+		strncpy(out->bonded_addr, out->peer_addr, sizeof(out->bonded_addr));
+	} else {
+		strncpy(out->peer_addr, "None", sizeof(out->peer_addr));
+		strncpy(out->bonded_addr, "None", sizeof(out->bonded_addr));
+	}
+}
+
+int espnow_uart_set_tx_win(uint8_t win)
+{
+	return wuart_arq_set_tx_win(win);
+}
+
+uint8_t espnow_uart_get_tx_win(void)
+{
+	return wuart_arq_get_tx_win();
+}
+
+int espnow_uart_set_adapt_thresholds(uint8_t hi_pct, uint8_t lo_pct)
+{
+	return wuart_arq_set_adapt_thresholds(hi_pct, lo_pct);
+}
+
+void espnow_uart_get_adapt_thresholds(uint8_t *hi_pct, uint8_t *lo_pct)
+{
+	wuart_arq_get_adapt_thresholds(hi_pct, lo_pct);
+}
+
+void espnow_uart_get_pkt_counts(uint32_t *tx_pkts, uint32_t *retx_pkts)
+{
+	wuart_arq_get_pkt_counts(tx_pkts, retx_pkts);
+}
+
+void espnow_uart_adapt_step(uint8_t fast_loss_pct, uint8_t slow_loss_pct)
+{
+	wuart_arq_adapt_step(fast_loss_pct, slow_loss_pct);
+}
+
+int espnow_uart_set_channel(uint8_t channel)
+{
+	if (channel < 1U || channel > 13U) {
+		return -EINVAL;
+	}
+
+	esp_err_t err = esp_wifi_set_channel(channel, WIFI_SECOND_CHAN_NONE);
+
+	if (err != ESP_OK) {
+		LOG_ERR("esp_wifi_set_channel(%u) failed: %d", channel, err);
+		return -EIO;
+	}
+
+	active_channel = channel;
+	LOG_INF("ESP-NOW channel set to %u", active_channel);
+	return 0;
+}
+
+uint8_t espnow_uart_get_channel(void)
+{
+	return active_channel;
+}
+
+int espnow_uart_submit_passkey(uint32_t passkey)
+{
+	if (pin_mode != WUART_PIN_ENTRY) {
+		return -EINVAL;
+	}
+	atomic_set(&cmd_passkey, (atomic_val_t)(passkey % 1000000U));
+	post_cmd(CMD_PASSKEY);
+	return 0;
+}
+
+void espnow_uart_cancel_passkey(void)
+{
+	post_cmd(CMD_CANCEL);
+}

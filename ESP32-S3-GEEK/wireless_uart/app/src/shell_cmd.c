@@ -1,6 +1,6 @@
 #include "app_config.h"
 #include "ble_uart.h"
-#include "softap_portal.h"
+#include "espnow_uart.h"
 #include "uart_bridge.h"
 
 #include <stdlib.h>
@@ -21,20 +21,32 @@ static int cmd_wuart_status(const struct shell *sh, size_t argc, char **argv)
 	uint8_t rlo = 2U;
 
 	app_config_get(&cfg);
-	ble_uart_get_status(&ble);
-	ble_uart_get_adapt_thresholds(&rhi, &rlo);
+	if (cfg.transport == APP_TRANSPORT_ESPNOW) {
+		espnow_uart_get_status(&ble);
+		espnow_uart_get_adapt_thresholds(&rhi, &rlo);
+	} else {
+		ble_uart_get_status(&ble);
+		ble_uart_get_adapt_thresholds(&rhi, &rlo);
+	}
 	uart_bridge_get_stats(&ustats);
 
+	shell_print(sh, "mode=%s", cfg.transport == APP_TRANSPORT_ESPNOW ? "espnow" : "ble");
+	shell_print(sh, "channel=%u",
+		    cfg.transport == APP_TRANSPORT_ESPNOW ? espnow_uart_get_channel()
+							  : cfg.wifi_channel);
 	shell_print(sh, "role=%s", cfg.role == APP_BLE_ROLE_CENTRAL ? "Central" : "Peripheral");
 	shell_print(sh, "baud=%u", cfg.uart_baudrate);
 	shell_print(sh, "name=%s", cfg.device_name);
-	shell_print(sh, "ble=%s",
+	shell_print(sh, "link=%s",
 		    ble.ready ? "Ready" : (ble.connected ? "Connected" : "Idle"));
 	shell_print(sh, "mtu=%u", ble.mtu);
 	shell_print(sh, "pkt_size=%u", ble.pkt_size);
-	shell_print(sh, "pkt_tier=%u (0:232B 1:180B 2:128B 3:64B)", ble.pkt_tier);
+	shell_print(sh, "pkt_tier=%u (0:%uB 1:180B 2:128B 3:64B)",
+		    ble.pkt_tier, cfg.transport == APP_TRANSPORT_ESPNOW ? 238U : 232U);
 	shell_print(sh, "fec_tier=%u (N=%u, 0=OFF)", ble.fec_tier, ble.fec_n);
-	shell_print(sh, "tx_win=%u", ble_uart_get_tx_win());
+	shell_print(sh, "tx_win=%u",
+		    cfg.transport == APP_TRANSPORT_ESPNOW ? espnow_uart_get_tx_win()
+							  : ble_uart_get_tx_win());
 	shell_print(sh, "retry_pct=%u", ble.retry_pct);
 	shell_print(sh, "retry_hi=%u", rhi);
 	shell_print(sh, "retry_lo=%u", rlo);
@@ -42,8 +54,9 @@ static int cmd_wuart_status(const struct shell *sh, size_t argc, char **argv)
 	shell_print(sh, "peer=%s", ble.peer_addr);
 	shell_print(sh, "bonded=%s", ble.bonded_addr);
 	shell_print(sh, "pairing=%s", ble.pairing_open ? "OPEN" : "Closed");
-	shell_print(sh, "softap=%s", softap_portal_is_active() ? "ON" : "OFF");
+	shell_print(sh, "sec_pin=%s", cfg.pin_required ? "ON" : "OFF");
 	shell_print(sh, "tlog=%s", cfg.traffic_log ? "ON" : "OFF");
+	shell_print(sh, "radio_rxq_drops=%u", ble.rxq_drops);
 	shell_print(sh, "rx_bytes=%u tx_bytes=%u rx_drops=%u tx_drops=%u",
 		    ustats.rx_bytes, ustats.tx_bytes, ustats.rx_drops, ustats.tx_drops);
 	return 0;
@@ -129,11 +142,48 @@ static int cmd_wuart_name(const struct shell *sh, size_t argc, char **argv)
 	return 0;
 }
 
+static int cmd_wuart_mode(const struct shell *sh, size_t argc, char **argv)
+{
+	ARG_UNUSED(argc);
+	struct app_config_data cfg;
+
+	app_config_get(&cfg);
+	if (strcmp(argv[1], "ble") == 0 || strcmp(argv[1], "0") == 0) {
+		cfg.transport = APP_TRANSPORT_BLE;
+	} else if (strcmp(argv[1], "espnow") == 0 || strcmp(argv[1], "esp-now") == 0 ||
+		   strcmp(argv[1], "1") == 0) {
+		cfg.transport = APP_TRANSPORT_ESPNOW;
+	} else {
+		shell_error(sh, "Usage: wuart mode <ble|espnow>");
+		return -EINVAL;
+	}
+
+	int err = app_config_save(&cfg);
+
+	if (err) {
+		shell_error(sh, "app_config_save failed: %d", err);
+		return err;
+	}
+
+	shell_print(sh, "OK mode=%s (rebooting...)",
+		    cfg.transport == APP_TRANSPORT_ESPNOW ? "espnow" : "ble");
+	k_sleep(K_MSEC(150));
+	sys_reboot(SYS_REBOOT_COLD);
+	return 0;
+}
+
 static int cmd_wuart_pair(const struct shell *sh, size_t argc, char **argv)
 {
 	ARG_UNUSED(argc);
 	ARG_UNUSED(argv);
-	ble_uart_start_pairing();
+	struct app_config_data cfg;
+
+	app_config_get(&cfg);
+	if (cfg.transport == APP_TRANSPORT_ESPNOW) {
+		espnow_uart_start_pairing();
+	} else {
+		ble_uart_start_pairing();
+	}
 	shell_print(sh, "OK pairing=OPEN");
 	return 0;
 }
@@ -142,10 +192,15 @@ static int cmd_wuart_unpair(const struct shell *sh, size_t argc, char **argv)
 {
 	ARG_UNUSED(argc);
 	ARG_UNUSED(argv);
-	int err = ble_uart_clear_bonds();
+	struct app_config_data cfg;
+
+	app_config_get(&cfg);
+	int err = (cfg.transport == APP_TRANSPORT_ESPNOW)
+			  ? espnow_uart_clear_bonds()
+			  : ble_uart_clear_bonds();
 
 	if (err) {
-		shell_error(sh, "ble_uart_clear_bonds failed: %d", err);
+		shell_error(sh, "clear_bonds failed: %d", err);
 		return err;
 	}
 	shell_print(sh, "OK bonds cleared");
@@ -175,27 +230,6 @@ static int cmd_wuart_tlog(const struct shell *sh, size_t argc, char **argv)
 	return 0;
 }
 
-static int cmd_wuart_softap(const struct shell *sh, size_t argc, char **argv)
-{
-	int err;
-
-	if (strcmp(argv[1], "on") == 0 || strcmp(argv[1], "1") == 0) {
-		err = softap_portal_start();
-	} else if (strcmp(argv[1], "off") == 0 || strcmp(argv[1], "0") == 0) {
-		err = softap_portal_stop();
-	} else {
-		shell_error(sh, "Usage: wuart softap <on|off>");
-		return -EINVAL;
-	}
-
-	if (err) {
-		shell_error(sh, "softap control failed: %d", err);
-		return err;
-	}
-	shell_print(sh, "OK softap=%s", softap_portal_is_active() ? "ON" : "OFF");
-	return 0;
-}
-
 static int cmd_wuart_txwin(const struct shell *sh, size_t argc, char **argv)
 {
 	ARG_UNUSED(argc);
@@ -206,16 +240,18 @@ static int cmd_wuart_txwin(const struct shell *sh, size_t argc, char **argv)
 		return -EINVAL;
 	}
 
-	int err = ble_uart_set_tx_win((uint8_t)win);
-
-	if (err) {
-		shell_error(sh, "ble_uart_set_tx_win failed: %d", err);
-		return err;
-	}
-
 	struct app_config_data cfg;
 
 	app_config_get(&cfg);
+	int err = (cfg.transport == APP_TRANSPORT_ESPNOW)
+			  ? espnow_uart_set_tx_win((uint8_t)win)
+			  : ble_uart_set_tx_win((uint8_t)win);
+
+	if (err) {
+		shell_error(sh, "set_tx_win failed: %d", err);
+		return err;
+	}
+
 	cfg.tx_win = (uint8_t)win;
 	err = app_config_save(&cfg);
 	if (err) {
@@ -238,16 +274,18 @@ static int cmd_wuart_adapt(const struct shell *sh, size_t argc, char **argv)
 		return -EINVAL;
 	}
 
-	int err = ble_uart_set_adapt_thresholds((uint8_t)hi, (uint8_t)lo);
-
-	if (err) {
-		shell_error(sh, "ble_uart_set_adapt_thresholds failed: %d", err);
-		return err;
-	}
-
 	struct app_config_data cfg;
 
 	app_config_get(&cfg);
+	int err = (cfg.transport == APP_TRANSPORT_ESPNOW)
+			  ? espnow_uart_set_adapt_thresholds((uint8_t)hi, (uint8_t)lo)
+			  : ble_uart_set_adapt_thresholds((uint8_t)hi, (uint8_t)lo);
+
+	if (err) {
+		shell_error(sh, "set_adapt_thresholds failed: %d", err);
+		return err;
+	}
+
 	cfg.retry_hi = (uint8_t)hi;
 	cfg.retry_lo = (uint8_t)lo;
 	err = app_config_save(&cfg);
@@ -285,6 +323,94 @@ static int cmd_wuart_window(const struct shell *sh, size_t argc, char **argv)
 	return 0;
 }
 
+static int cmd_wuart_channel(const struct shell *sh, size_t argc, char **argv)
+{
+	ARG_UNUSED(argc);
+	unsigned long ch = strtoul(argv[1], NULL, 10);
+
+	if (ch < 1UL || ch > 13UL) {
+		shell_error(sh, "Invalid channel %s (range: 1..13)", argv[1]);
+		return -EINVAL;
+	}
+
+	struct app_config_data cfg;
+
+	app_config_get(&cfg);
+	cfg.wifi_channel = (uint8_t)ch;
+	int err = app_config_save(&cfg);
+
+	if (err) {
+		shell_error(sh, "app_config_save failed: %d", err);
+		return err;
+	}
+
+	if (cfg.transport == APP_TRANSPORT_ESPNOW) {
+		err = espnow_uart_set_channel((uint8_t)ch);
+		if (err) {
+			shell_error(sh, "espnow_uart_set_channel failed: %d", err);
+			return err;
+		}
+	}
+
+	shell_print(sh, "OK channel=%lu", ch);
+	return 0;
+}
+
+static int cmd_wuart_sec(const struct shell *sh, size_t argc, char **argv)
+{
+	ARG_UNUSED(argc);
+	bool enable;
+
+	if (strcmp(argv[1], "on") == 0 || strcmp(argv[1], "1") == 0) {
+		enable = true;
+	} else if (strcmp(argv[1], "off") == 0 || strcmp(argv[1], "0") == 0) {
+		enable = false;
+	} else {
+		shell_error(sh, "Usage: wuart sec <on|off>");
+		return -EINVAL;
+	}
+
+	struct app_config_data cfg;
+
+	app_config_get(&cfg);
+	cfg.pin_required = enable;
+	int err = app_config_save(&cfg);
+
+	if (err) {
+		shell_error(sh, "app_config_save failed: %d", err);
+		return err;
+	}
+
+	shell_print(sh, "OK sec_pin=%s (reboot/unpair to apply)", enable ? "ON" : "OFF");
+	return 0;
+}
+
+static int cmd_wuart_passkey(const struct shell *sh, size_t argc, char **argv)
+{
+	ARG_UNUSED(argc);
+	unsigned long pin = strtoul(argv[1], NULL, 10);
+
+	if (pin > 999999UL) {
+		shell_error(sh, "Invalid passkey %s (range: 000000..999999)", argv[1]);
+		return -EINVAL;
+	}
+
+	struct app_config_data cfg;
+
+	app_config_get(&cfg);
+	int err = (cfg.transport == APP_TRANSPORT_ESPNOW)
+			  ? espnow_uart_submit_passkey((uint32_t)pin)
+			  : ble_uart_submit_passkey((uint32_t)pin);
+
+	if (err) {
+		shell_error(sh, "submit_passkey failed: %d", err);
+		return err;
+	}
+
+	shell_print(sh, "OK passkey=%06lu submitted", pin);
+	return 0;
+}
+
 static int cmd_wuart_reboot(const struct shell *sh, size_t argc, char **argv)
 {
 	ARG_UNUSED(argc);
@@ -298,13 +424,16 @@ static int cmd_wuart_reboot(const struct shell *sh, size_t argc, char **argv)
 SHELL_STATIC_SUBCMD_SET_CREATE(sub_wuart,
 	SHELL_CMD_ARG(status, NULL, "Show current wireless UART status", cmd_wuart_status, 1, 0),
 	SHELL_CMD_ARG(baud, NULL, "Set & save UART0 baud rate (1200..2000000)", cmd_wuart_baud, 2, 0),
-	SHELL_CMD_ARG(role, NULL, "Set BLE role <central|peripheral> (reboot)", cmd_wuart_role, 2, 0),
+	SHELL_CMD_ARG(mode, NULL, "Set transport <ble|espnow> and reboot", cmd_wuart_mode, 2, 0),
+	SHELL_CMD_ARG(ch, NULL, "Set & save ESP-NOW Wi-Fi channel (1..13)", cmd_wuart_channel, 2, 0),
+	SHELL_CMD_ARG(sec, NULL, "Require random PIN pairing <on|off>", cmd_wuart_sec, 2, 0),
+	SHELL_CMD_ARG(passkey, NULL, "Enter 6-digit pairing PIN <000000..999999>", cmd_wuart_passkey, 2, 0),
+	SHELL_CMD_ARG(role, NULL, "Set role <central|peripheral> (reboot)", cmd_wuart_role, 2, 0),
 	SHELL_CMD_ARG(name, NULL, "Set BLE device name (reboot)", cmd_wuart_name, 2, 0),
 	SHELL_CMD_ARG(pair, NULL, "Open 60s Just Works pairing window", cmd_wuart_pair, 1, 0),
 	SHELL_CMD_ARG(unpair, NULL, "Clear stored BLE bonds", cmd_wuart_unpair, 1, 0),
 	SHELL_CMD_ARG(tlog, NULL, "Set verbose packet logging <on|off>", cmd_wuart_tlog, 2, 0),
-	SHELL_CMD_ARG(softap, NULL, "Control SoftAP web portal <on|off>", cmd_wuart_softap, 2, 0),
-	SHELL_CMD_ARG(txwin, NULL, "Set & save BLE ARQ in-flight window (1..8)", cmd_wuart_txwin, 2, 0),
+	SHELL_CMD_ARG(txwin, NULL, "Set & save ARQ in-flight window (1..12)", cmd_wuart_txwin, 2, 0),
 	SHELL_CMD_ARG(adapt, NULL, "Set & save tier retry thresholds <hi%> <lo%>", cmd_wuart_adapt, 3, 0),
 	SHELL_CMD_ARG(window, NULL, "Set & save EMA time window (5..3600 sec)", cmd_wuart_window, 2, 0),
 	SHELL_CMD_ARG(reboot, NULL, "Reboot device", cmd_wuart_reboot, 1, 0),

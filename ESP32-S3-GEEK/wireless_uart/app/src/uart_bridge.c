@@ -1,6 +1,7 @@
 #include "uart_bridge.h"
 #include "app_config.h"
 #include "ble_uart.h"
+#include "espnow_uart.h"
 
 #include <zephyr/device.h>
 #include <zephyr/drivers/uart.h>
@@ -18,6 +19,8 @@ LOG_MODULE_REGISTER(uart_bridge, LOG_LEVEL_INF);
 #define UART_RB_SIZE CONFIG_APP_UART_RB_SIZE
 #define UART_BLE_CHUNK_MAX 240
 #define UART_RX_IDLE_FLUSH_MS 8
+#define UART_RX_BUSY_RETRY_MS 2
+#define UART_RX_NOLINK_RETRY_MS 5
 
 static const struct device *const uart_dev = DEVICE_DT_GET(UART_BRIDGE_NODE);
 
@@ -25,11 +28,9 @@ static const struct device *const uart_dev = DEVICE_DT_GET(UART_BRIDGE_NODE);
 RING_BUF_DECLARE(uart_rx_rb, UART_RB_SIZE);
 RING_BUF_DECLARE(uart_tx_rb, UART_RB_SIZE);
 
-/* Deep PSRAM ring buffers for burst absorption */
+/* Deep PSRAM ring buffer for RX burst absorption */
 static struct ring_buf psram_rx_rb;
-static struct ring_buf psram_tx_rb;
 static bool psram_rx_active;
-static bool psram_tx_active;
 static uint32_t psram_rb_cap;
 #ifdef CONFIG_ESP_SPIRAM
 static uint8_t psram_rx_buf[CONFIG_APP_UART_PSRAM_RB_SIZE]
@@ -37,7 +38,6 @@ static uint8_t psram_rx_buf[CONFIG_APP_UART_PSRAM_RB_SIZE]
 #endif
 
 static K_MUTEX_DEFINE(psram_rx_lock);
-static K_MUTEX_DEFINE(psram_tx_lock);
 
 static struct k_spinlock stats_lock;
 static uart_bridge_rx_cb_t app_rx_cb;
@@ -45,7 +45,8 @@ static struct uart_bridge_stats stats;
 static uint32_t rx_peak_used;
 static uint32_t tx_peak_used;
 static struct k_work_delayable rx_flush_work;
-static struct k_work tx_refill_work;
+/* Radio refused data: a retry is due, the ISR must not push it back */
+static atomic_t rx_backlogged;
 static struct k_work_q uart_wq;
 K_THREAD_STACK_DEFINE(uart_wq_stack, 4096);
 
@@ -78,13 +79,43 @@ static void drain_sram_rx_to_psram(void)
 	k_spin_unlock(&stats_lock, key);
 }
 
+/* Hand one chunk to the radio; on backpressure schedule a retry and return false */
+static bool forward_chunk(const uint8_t *buf, uint32_t len)
+{
+	int err = app_rx_cb ? app_rx_cb(buf, len) : 0;
+	uint32_t retry_ms = 0;
+
+	if (err == -ENOMEM || err == -EAGAIN || err == -ENOBUFS) {
+		retry_ms = UART_RX_BUSY_RETRY_MS;
+	} else if (err == -ENOTCONN || err == -EACCES) {
+		retry_ms = UART_RX_NOLINK_RETRY_MS;
+	}
+	if (retry_ms != 0U) {
+		atomic_set(&rx_backlogged, 1);
+		k_work_reschedule_for_queue(&uart_wq, &rx_flush_work, K_MSEC(retry_ms));
+		return false;
+	}
+
+	if (app_config_traffic_log_enabled()) {
+		LOG_INF("UART0 RX -> radio: %u B", len);
+	}
+	return true;
+}
+
 static void rx_flush_handler(struct k_work *work)
 {
 	ARG_UNUSED(work);
 
+	atomic_set(&rx_backlogged, 0);
+
+	struct app_config_data cfg;
 	uint8_t buf[UART_BLE_CHUNK_MAX];
 	uint32_t len;
-	size_t chunk_max = ble_uart_max_payload();
+
+	app_config_get(&cfg);
+	size_t chunk_max = (cfg.transport == APP_TRANSPORT_ESPNOW)
+				   ? espnow_uart_max_payload()
+				   : ble_uart_max_payload();
 
 	if (chunk_max == 0U || chunk_max > sizeof(buf)) {
 		chunk_max = sizeof(buf);
@@ -95,22 +126,8 @@ static void rx_flush_handler(struct k_work *work)
 		drain_sram_rx_to_psram();
 		while ((len = ring_buf_peek(&psram_rx_rb, buf, chunk_max)) > 0) {
 			k_mutex_unlock(&psram_rx_lock);
-			if (app_rx_cb) {
-				int err = app_rx_cb(buf, len);
-
-				if (err == -ENOMEM || err == -EAGAIN || err == -ENOBUFS) {
-					k_work_reschedule_for_queue(&uart_wq, &rx_flush_work,
-								    K_MSEC(2));
-					return;
-				}
-				if (err == -ENOTCONN || err == -EACCES) {
-					k_work_reschedule_for_queue(&uart_wq, &rx_flush_work,
-								    K_MSEC(5));
-					return;
-				}
-			}
-			if (app_config_traffic_log_enabled()) {
-				LOG_INF("UART0 RX -> BLE: %u B", len);
+			if (!forward_chunk(buf, len)) {
+				return;
 			}
 			k_mutex_lock(&psram_rx_lock, K_FOREVER);
 			ring_buf_get(&psram_rx_rb, buf, len);
@@ -121,58 +138,11 @@ static void rx_flush_handler(struct k_work *work)
 	}
 
 	while ((len = ring_buf_peek(&uart_rx_rb, buf, chunk_max)) > 0) {
-		if (app_rx_cb) {
-			int err = app_rx_cb(buf, len);
-
-			if (err == -ENOMEM || err == -EAGAIN || err == -ENOBUFS) {
-				k_work_reschedule_for_queue(&uart_wq, &rx_flush_work, K_MSEC(2));
-				return;
-			}
-			if (err == -ENOTCONN || err == -EACCES) {
-				k_work_reschedule_for_queue(&uart_wq, &rx_flush_work, K_MSEC(5));
-				return;
-			}
-		}
-		if (app_config_traffic_log_enabled()) {
-			LOG_INF("UART0 RX -> BLE: %u B", len);
+		if (!forward_chunk(buf, len)) {
+			return;
 		}
 		ring_buf_get(&uart_rx_rb, buf, len);
 	}
-}
-
-static void drain_psram_tx_to_sram(void)
-{
-	uint8_t tmp[256];
-	bool moved = false;
-
-	while (ring_buf_space_get(&uart_tx_rb) > 0U) {
-		uint32_t space = ring_buf_space_get(&uart_tx_rb);
-		uint32_t want = (space < sizeof(tmp)) ? space : sizeof(tmp);
-		uint32_t got = ring_buf_get(&psram_tx_rb, tmp, want);
-
-		if (got == 0U) {
-			break;
-		}
-		ring_buf_put(&uart_tx_rb, tmp, got);
-		moved = true;
-	}
-
-	if (moved) {
-		uart_irq_tx_enable(uart_dev);
-	}
-}
-
-static void tx_refill_handler(struct k_work *work)
-{
-	ARG_UNUSED(work);
-
-	if (!psram_tx_active) {
-		return;
-	}
-
-	k_mutex_lock(&psram_tx_lock, K_FOREVER);
-	drain_psram_tx_to_sram();
-	k_mutex_unlock(&psram_tx_lock);
 }
 
 static void uart_isr(const struct device *dev, void *user_data)
@@ -199,7 +169,11 @@ static void uart_isr(const struct device *dev, void *user_data)
 				}
 				k_spin_unlock(&stats_lock, key);
 
-				if (used >= UART_BLE_CHUNK_MAX) {
+				if (atomic_get(&rx_backlogged)) {
+					/* No-op while the retry is already pending */
+					k_work_schedule_for_queue(&uart_wq, &rx_flush_work,
+								  K_MSEC(UART_RX_BUSY_RETRY_MS));
+				} else if (used >= UART_BLE_CHUNK_MAX) {
 					k_work_reschedule_for_queue(&uart_wq, &rx_flush_work,
 								    K_NO_WAIT);
 				} else {
@@ -223,11 +197,6 @@ static void uart_isr(const struct device *dev, void *user_data)
 					stats.tx_bytes += (uint32_t)sent;
 					k_spin_unlock(&stats_lock, key);
 				}
-			}
-
-			if (psram_tx_active &&
-			    ring_buf_size_get(&uart_tx_rb) < (UART_RB_SIZE / 2U)) {
-				k_work_submit_to_queue(&uart_wq, &tx_refill_work);
 			}
 
 			if (ring_buf_is_empty(&uart_tx_rb)) {
@@ -282,7 +251,6 @@ int uart_bridge_init(uint32_t baudrate, uart_bridge_rx_cb_t rx_cb)
 			   K_PRIO_COOP(7), NULL);
 	k_thread_name_set(k_work_queue_thread_get(&uart_wq), "uart_drain");
 	k_work_init_delayable(&rx_flush_work, rx_flush_handler);
-	k_work_init(&tx_refill_work, tx_refill_handler);
 	init_psram_queues();
 
 	uart_irq_callback_user_data_set(uart_dev, uart_isr, NULL);
@@ -323,32 +291,6 @@ size_t uart_bridge_write(const uint8_t *data, size_t len)
 		return 0;
 	}
 
-	if (psram_tx_active) {
-		k_mutex_lock(&psram_tx_lock, K_FOREVER);
-		uint32_t put = ring_buf_put(&psram_tx_rb, data, (uint32_t)len);
-		uint32_t used = ring_buf_size_get(&psram_tx_rb);
-		k_spinlock_key_t key = k_spin_lock(&stats_lock);
-
-		if (used > tx_peak_used) {
-			tx_peak_used = used;
-		}
-		if (put < (uint32_t)len) {
-			stats.tx_drops += ((uint32_t)len - put);
-		}
-		k_spin_unlock(&stats_lock, key);
-		drain_psram_tx_to_sram();
-		k_mutex_unlock(&psram_tx_lock);
-
-		if (put < (uint32_t)len) {
-			LOG_WRN("UART0 PSRAM TX queue full, dropped %u bytes",
-				(uint32_t)len - put);
-		}
-		if (put > 0 && app_config_traffic_log_enabled()) {
-			LOG_INF("BLE -> UART0 TX: %u B", put);
-		}
-		return put;
-	}
-
 	k_spinlock_key_t key = k_spin_lock(&stats_lock);
 	uint32_t put = ring_buf_put(&uart_tx_rb, data, (uint32_t)len);
 	uint32_t used = ring_buf_size_get(&uart_tx_rb);
@@ -368,7 +310,7 @@ size_t uart_bridge_write(const uint8_t *data, size_t len)
 
 	if (put > 0) {
 		if (app_config_traffic_log_enabled()) {
-			LOG_INF("BLE -> UART0 TX: %u B", put);
+			LOG_INF("Radio -> UART0 TX: %u B", put);
 		}
 		uart_irq_tx_enable(uart_dev);
 	}
@@ -385,27 +327,18 @@ void uart_bridge_get_stats(struct uart_bridge_stats *out)
 	uint32_t rx_cur = 0;
 	uint32_t tx_cur = 0;
 	uint32_t rx_cap = psram_rx_active ? psram_rb_cap : UART_RB_SIZE;
-	uint32_t tx_cap = psram_tx_active ? psram_rb_cap : UART_RB_SIZE;
 
 	if (psram_rx_active) {
 		k_mutex_lock(&psram_rx_lock, K_FOREVER);
 		rx_cur = ring_buf_size_get(&psram_rx_rb);
 		k_mutex_unlock(&psram_rx_lock);
 	}
-	if (psram_tx_active) {
-		k_mutex_lock(&psram_tx_lock, K_FOREVER);
-		tx_cur = ring_buf_size_get(&psram_tx_rb);
-		k_mutex_unlock(&psram_tx_lock);
-	}
-
 	k_spinlock_key_t key = k_spin_lock(&stats_lock);
 
 	if (!psram_rx_active) {
 		rx_cur = ring_buf_size_get(&uart_rx_rb);
 	}
-	if (!psram_tx_active) {
-		tx_cur = ring_buf_size_get(&uart_tx_rb);
-	}
+	tx_cur = ring_buf_size_get(&uart_tx_rb);
 
 	uint32_t rx_max = (rx_peak_used > rx_cur) ? rx_peak_used : rx_cur;
 	uint32_t tx_max = (tx_peak_used > tx_cur) ? tx_peak_used : tx_cur;
@@ -417,19 +350,11 @@ void uart_bridge_get_stats(struct uart_bridge_stats *out)
 	k_spin_unlock(&stats_lock, key);
 
 	out->rx_buf_pct = (uint8_t)(((uint64_t)rx_max * 100ULL) / rx_cap);
-	out->tx_buf_pct = (uint8_t)(((uint64_t)tx_max * 100ULL) / tx_cap);
+	out->tx_buf_pct = (uint8_t)(((uint64_t)tx_max * 100ULL) / UART_RB_SIZE);
 }
 
 size_t uart_bridge_tx_space(void)
 {
-	if (psram_tx_active) {
-		k_mutex_lock(&psram_tx_lock, K_FOREVER);
-		uint32_t space = ring_buf_space_get(&psram_tx_rb);
-
-		k_mutex_unlock(&psram_tx_lock);
-		return (size_t)space;
-	}
-
 	k_spinlock_key_t key = k_spin_lock(&stats_lock);
 	uint32_t space = ring_buf_space_get(&uart_tx_rb);
 

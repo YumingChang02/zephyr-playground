@@ -8,6 +8,7 @@
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
 #include <zephyr/sys/byteorder.h>
+#include <zephyr/sys/crc.h>
 
 LOG_MODULE_REGISTER(lcd_ui, LOG_LEVEL_INF);
 
@@ -22,6 +23,11 @@ static uint16_t lcd_strip_buf[LCD_MAX_W * LCD_STRIP_H];
 static uint16_t lcd_w = 240;
 static uint16_t lcd_h = 136;
 static bool lcd_ready;
+
+/* CRC of what each strip currently shows; unchanged strips are not sent again */
+#define LCD_MAX_STRIPS (LCD_MAX_W / LCD_STRIP_H)
+static uint32_t strip_crc[LCD_MAX_STRIPS];
+static bool strip_valid[LCD_MAX_STRIPS];
 
 static inline uint16_t rgb565(uint8_t r5, uint8_t g6, uint8_t b5)
 {
@@ -136,6 +142,30 @@ static void strip_fill_rect(int strip_y0, int x, int y, int w, int h, uint16_t c
 	}
 }
 
+static void strip_flush(int y0, int strip_h)
+{
+	size_t len = (size_t)lcd_w * strip_h * sizeof(uint16_t);
+	uint32_t crc = crc32_ieee((const uint8_t *)lcd_strip_buf, len);
+	size_t idx = (size_t)(y0 / LCD_STRIP_H);
+
+	if (idx < LCD_MAX_STRIPS && strip_valid[idx] && strip_crc[idx] == crc) {
+		return;
+	}
+
+	struct display_buffer_descriptor desc = {
+		.buf_size = (uint32_t)len,
+		.width = lcd_w,
+		.height = (uint16_t)strip_h,
+		.pitch = lcd_w,
+	};
+	int err = display_write(display_dev, 0, y0, &desc, lcd_strip_buf);
+
+	if (idx < LCD_MAX_STRIPS) {
+		strip_crc[idx] = crc;
+		strip_valid[idx] = (err == 0);
+	}
+}
+
 static void format_bps(char *out, size_t out_sz, const char *prefix, uint32_t bps)
 {
 	if (bps >= 10000) {
@@ -192,9 +222,23 @@ void lcd_ui_update(const struct lcd_ui_state *state)
 	const char *mode_str;
 	uint16_t mode_col;
 
-	if (state->softap_active) {
-		mode_str = "MODE: SOFTAP 192.168.4.1";
-		mode_col = cyan;
+	char pin_mode_buf[32];
+
+	if (state->pin_mode == WUART_PIN_DISPLAY) {
+		snprintf(pin_mode_buf, sizeof(pin_mode_buf), "PAIR PIN: %06u", state->display_pin);
+		mode_str = pin_mode_buf;
+		mode_col = amber;
+	} else if (state->transport == APP_TRANSPORT_ESPNOW) {
+		if (state->pairing_open) {
+			mode_str = "MODE: ESP-NOW PAIRING";
+			mode_col = amber;
+		} else if (state->ble_ready) {
+			mode_str = "MODE: ESP-NOW READY";
+			mode_col = green;
+		} else {
+			mode_str = "MODE: ESP-NOW DISCOVER";
+			mode_col = amber;
+		}
 	} else if (state->pairing_open) {
 		mode_str = "MODE: PAIRING OPEN (JW)";
 		mode_col = amber;
@@ -359,15 +403,57 @@ void lcd_ui_update(const struct lcd_ui_state *state)
 		}
 		strip_fill_rect(y0, bar_mid, y_bar2 + 1, 1, bar_h - 2, white);
 
-		struct display_buffer_descriptor desc = {
-			.buf_size = (uint32_t)(lcd_w * strip_h * sizeof(uint16_t)),
-			.width = lcd_w,
-			.height = (uint16_t)strip_h,
-			.pitch = lcd_w,
-			.frame_incomplete = (y0 + strip_h < lcd_h),
-		};
+		strip_flush(y0, strip_h);
+	}
 
-		display_write(display_dev, 0, y0, &desc, lcd_strip_buf);
+	k_mutex_unlock(&lcd_mutex);
+}
+
+void lcd_ui_draw_menu(const struct lcd_menu_view *view)
+{
+	if (!lcd_ready || !view) {
+		return;
+	}
+
+	uint16_t bg = rgb565(0, 0, 0);
+	uint16_t hdr_bg = rgb565(3, 8, 12);
+	uint16_t line_c = rgb565(6, 12, 16);
+	uint16_t sel_bg = rgb565(4, 16, 22);
+	uint16_t cyan = rgb565(0, 56, 31);
+	uint16_t white = rgb565(31, 63, 31);
+	uint16_t amber = rgb565(31, 48, 0);
+	uint16_t muted = rgb565(18, 36, 20);
+
+	k_mutex_lock(&lcd_mutex, K_FOREVER);
+
+	for (int y0 = 0; y0 < lcd_h; y0 += LCD_STRIP_H) {
+		int strip_h = (y0 + LCD_STRIP_H <= lcd_h) ? LCD_STRIP_H : (lcd_h - y0);
+
+		for (int i = 0; i < lcd_w * strip_h; i++) {
+			lcd_strip_buf[i] = bg;
+		}
+
+		strip_fill_rect(y0, 0, 0, lcd_w, 22, hdr_bg);
+		strip_fill_rect(y0, 0, 22, lcd_w, 1, line_c);
+		strip_draw_text(y0, 8, 5, view->title, cyan, 2);
+
+		int row_h = 18;
+		int y_start = 26;
+
+		for (int r = 0; r < view->row_count && r < LCD_MENU_MAX_ROWS; r++) {
+			int ry = y_start + r * row_h;
+
+			if (view->row_selected[r]) {
+				strip_fill_rect(y0, 4, ry, lcd_w - 8, row_h - 2, sel_bg);
+			}
+			strip_draw_text(y0, 8, ry + 4, view->rows[r],
+					view->row_selected[r] ? amber : white, 1);
+		}
+
+		strip_fill_rect(y0, 0, lcd_h - 14, lcd_w, 1, line_c);
+		strip_draw_text(y0, 8, lcd_h - 11, view->hint, muted, 1);
+
+		strip_flush(y0, strip_h);
 	}
 
 	k_mutex_unlock(&lcd_mutex);

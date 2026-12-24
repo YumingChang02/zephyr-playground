@@ -1,0 +1,65 @@
+/*
+ * ESP32-C5-WROOM-1-N8R8 (8 MB flash, 8 MB PSRAM), as fitted to ESP32-C5-DevKitC-1.
+ * Flash and PSRAM sizes come from the esp32c5_devkitc board definition.
+ */
+/ {
+	chosen {
+		/* Logs and shell on native USB (GPIO13/14); UART1 carries bridged data only */
+		zephyr,console = &usb_serial;
+		zephyr,shell-uart = &usb_serial;
+	};
+
+	aliases {
+		/*
+		 * UART being bridged: TX = GPIO24, RX = GPIO23. Not UART0: the chip's
+		 * ROM prints its boot message on GPIO11 before any firmware runs.
+		 */
+		wuart-uart = &uart1;
+	};
+};
+
+&usb_serial {
+	status = "okay";
+};
+
+&pinctrl {
+	uart1_bridge: uart1_bridge {
+		group1 {
+			pinmux = <UART1_TX_GPIO24>;
+			output-high;
+		};
+
+		group2 {
+			pinmux = <UART1_RX_GPIO23>;
+			bias-pull-up;
+		};
+	};
+};
+
+&uart0 {
+	status = "disabled";
+};
+
+&uart1 {
+	status = "okay";
+	current-speed = <115200>;
+	pinctrl-0 = <&uart1_bridge>;
+	pinctrl-names = "default";
+};
+
+/* Enabled by the DevKitC board but unused here; TWAI would also claim the USB pins */
+&twai0 {
+	status = "disabled";
+};
+
+&i2c0 {
+	status = "disabled";
+};
+
+&spi2 {
+	status = "disabled";
+};
+
+&ieee802154 {
+	status = "disabled";
+};

@@ -1,0 +1,48 @@
+source "Kconfig.zephyr"
+
+menu "Wireless UART Configuration"
+
+config APP_DEFAULT_ROLE_CENTRAL
+	bool "Default BLE role is Central (otherwise Peripheral)"
+	default n
+	help
+	  Select the initial BLE role before any configuration is saved to NVS.
+	  Can be changed at runtime via the USB-ACM `wuart` shell.
+
+config APP_UART_BAUDRATE
+	int "Default hardware UART1 baud rate"
+	default 115200
+	help
+	  Baud rate for hardware UART1 (GPIO 24 TX / GPIO 23 RX).
+
+config APP_UART_RB_SIZE
+	int "Hardware UART1 ISR ring buffer size (bytes each)"
+	default 8192
+	help
+	  Size in bytes of each UART1 ISR ring buffer. RX is in internal SRAM,
+	  TX in PSRAM.
+
+config APP_UART_PSRAM_RB_SIZE
+	int "Hardware UART1 PSRAM RX queue size (bytes)"
+	default 8060928
+	help
+	  Size in bytes of the PSRAM RX ring buffer when CONFIG_ESP_SPIRAM=y.
+	  The default (7872 KiB) leaves room for CONFIG_ESP_SPIRAM_HEAP_SIZE
+	  (256 KiB, used by the Wi-Fi driver) and 64 KiB of smaller buffers in
+	  the 8 MiB PSRAM; exceeding it fails at link.
+
+config APP_LCD_UI
+	bool "ST7789 status screen and 3-way switch menu"
+	default y
+	depends on DISPLAY
+	help
+	  Needs external hardware; build with lcd.conf and lcd.overlay. Without
+	  it everything is controlled by the `wuart` shell and the BOOT button.
+
+config APP_BLE_PAIRING_TIMEOUT_SEC
+	int "BLE pairing window duration (seconds)"
+	default 60
+	help
+	  Duration of the open Just Works pairing window when triggered.
+
+endmenu

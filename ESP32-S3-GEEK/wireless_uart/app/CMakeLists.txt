@@ -8,8 +8,12 @@ target_sources(app PRIVATE
 	src/main.c
 	src/app_config.c
 	src/uart_bridge.c
+	src/wuart_arq.c
+	src/wuart_pake.c
 	src/ble_uart.c
-	src/softap_portal.c
+	src/espnow_uart.c
 	src/lcd_ui.c
+	src/menu_ui.c
+	src/switch_input.c
 	src/shell_cmd.c
 )

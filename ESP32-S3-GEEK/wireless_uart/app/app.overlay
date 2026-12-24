@@ -1,6 +1,25 @@
 / {
 	aliases {
 		lcd-bl = &lcd_bl;
+		sw-left = &sw_left_node;
+		sw-right = &sw_right_node;
+		sw-push = &sw_push_node;
+	};
+
+	nav_keys {
+		compatible = "gpio-keys";
+		sw_left_node: sw_left {
+			gpios = <&gpio0 6 (GPIO_PULL_UP | GPIO_ACTIVE_LOW)>;
+			label = "3-Way Switch Left";
+		};
+		sw_right_node: sw_right {
+			gpios = <&gpio0 13 (GPIO_PULL_UP | GPIO_ACTIVE_LOW)>;
+			label = "3-Way Switch Right";
+		};
+		sw_push_node: sw_push {
+			gpios = <&gpio0 14 (GPIO_PULL_UP | GPIO_ACTIVE_LOW)>;
+			label = "3-Way Switch Push";
+		};
 	};
 
 	lcd_backlight {

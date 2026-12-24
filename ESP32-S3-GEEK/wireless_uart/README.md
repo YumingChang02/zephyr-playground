@@ -1,14 +1,14 @@
 # ESP32-S3-GEEK Wireless UART (`wireless_uart`)
 
-Bidirectional wireless UART bridge for the **Waveshare ESP32-S3-GEEK** (`esp32s3_geek/esp32s3/procpu`) over **BLE (Nordic UART Service)** with **Just Works** pairing/bonding, **USB Serial/JTAG** dedicated to logging, an on-board **240x136 ST7789 LCD status & TX/RX bps** display, and an on-demand **Wi-Fi SoftAP web configuration portal** triggered by `GPIO 0` (`BOOT`).
+Bidirectional wireless UART bridge for the **Waveshare ESP32-S3-GEEK** (`esp32s3_geek/esp32s3/procpu`) over **BLE (Nordic UART Service)** or **ESP-NOW**, with **USB Serial/JTAG** (`wuart` shell + logging) and an on-board **240x136 ST7789 LCD status & TX/RX bps** display.
 
 ## Pinout & Interfaces
 | Interface | Pins / Device | Function |
 | :--- | :--- | :--- |
-| **USB Serial/JTAG** | USB-A (`&usb_serial`) | Zephyr `LOG_*` console only |
-| **Hardware UART0** | `GPIO 43` (TXD), `GPIO 44` (RXD) | Data UART bridged over BLE |
-| **Trigger Button (`sw0`)** | `GPIO 0` (BOOT) | **Short press**: BLE Just Works pairing<br>**Long press (>= 1.5s)**: Toggle SoftAP Web UI |
-| **ST7789 LCD** | 240x136 (`SPI2`, BL `GPIO 7`) | Role, BLE/SoftAP mode, baud, live TX/RX bps |
+| **USB Serial/JTAG** | USB-A (`&usb_serial`) | Zephyr `LOG_*` console & `wuart` shell |
+| **Hardware UART0** | `GPIO 43` (TXD), `GPIO 44` (RXD) | Data UART bridged over BLE or ESP-NOW |
+| **Trigger Button (`sw0`)** | `GPIO 0` (BOOT) | Press to open 60s pairing/discovery window |
+| **ST7789 LCD** | 240x136 (`SPI2`, BL `GPIO 7`) | Role, transport mode, baud, live TX/RX bps, FEC & pkt size |
 
 ## Build & Flash
 ```bash
@@ -19,12 +19,15 @@ uv run west espressif monitor -d build
 ```
 
 ## Quick Start
-1. Hold `GPIO 0` (BOOT) for `>= 1.5s` to start SoftAP (`ESP32S3-UART-CFG`), open `http://192.168.4.1/`, select **Peripheral** or **Central**, and set the UART0 baud rate (**Apply Baud Now** or **Save & Reboot**).
-2. Short-press `GPIO 0` on both peers to open the 60s Just Works pairing window. They will bond in NVS and auto-reconnect on future boots.
+1. Open the USB-ACM shell (`uv run west espressif monitor -d build`) and configure `wuart role <central|peripheral>`, `wuart baud <rate>`, and `wuart mode <ble|espnow>`.
+2. Press `GPIO 0` (`BOOT`) or run `wuart pair` on both peers to pair/discover. They will bond/save and auto-connect on future boots.
 
 ## Protocol, ACK Piggybacking & Dynamic XOR FEC
 - **8-byte ARQ Header + ACK Piggybacking**: Every BLE frame uses an 8-byte header (`magic`, `type | WUART_FLAG_ACK`, `seq`, `ack_seq`, `crc16`). Pending cumulative ACKs are piggybacked onto outgoing `DATA`, `FEC`, or resent packets, with a `2 ms` delayed standalone `ACK` fallback (or immediate `ACK` every `tx_win / 2` packets) for one-way traffic.
-- **Selective / Head-Only Resend & Reconnect Preservation**: Default `tx_win = 12` (matching the controller's 12 ACL TX buffers). On timeout, `retx_work_handler()` resends only the oldest un-ACKed slot (`tx_head`), while the receiver's `fec_rx_ring[12]` buffers out-of-order packets. Un-ACKed `tx_win` payloads and PSRAM RX data (`960 KB` `.ext_ram.bss`) are preserved across BLE reconnects.
+- **Head-Only Resend, Fast Retransmit & Reconnect Preservation**: Default `tx_win = 12` (matching the controller's 12 ACL TX buffers). Only the oldest un-ACKed packet is resent: immediately (once) after 3 duplicate ACKs, otherwise on timeout. The receiver buffers out-of-order packets in `fec_rx_ring`. Un-ACKed `tx_win` payloads and PSRAM RX data (`1792 KB` `.ext_ram.bss`) are preserved, in order, across reconnects; packets whose ACK was lost at that moment may be delivered twice.
+- **ESP-NOW Session Handshake (`SYNC`, 0x16)**: Each side picks a random session ID whenever its ARQ state restarts (boot, give-up). Data flows only after both sides have echoed each other's ID, so a reboot or long outage resets sequence numbers on both ends together.
+- **ESP-NOW PIN Pairing (`PAKE`, 0x17)**: With `wuart sec on`, the 6-digit PIN authenticates an EC J-PAKE (P-256) exchange that yields the CCMP key. A recorded pairing cannot be used to guess the PIN, and the Peripheral shows a new PIN after each failed attempt.
+- **Compatibility**: Both boards must run the same firmware generation. PIN bonds made by older firmware are ignored and must be paired again.
 - **Dynamic XOR FEC & Packet-Size Adaptation**:
   - Uses dual-timescale EMAs (`8 s` fast EMA for tightening at `>= retry_hi`, `60 s` slow EMA for recovery at `<= retry_lo`) with asymmetric cooldowns (`10 s` tighten / `30 s` recover).
   - **Tighten ladder**: Enables/tightens XOR parity `FEC` first (`OFF → N=10 → N=6 → N=4`), then steps down packet size (`232 B → 180 B → 128 B → 64 B`). Partial groups (`>= 2` packets) flush parity after `20 ms` (`fec_flush_work`).
