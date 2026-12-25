@@ -9,6 +9,8 @@
 #include <zephyr/logging/log.h>
 #include <zephyr/sys/ring_buffer.h>
 
+#include <hal/uart_ll.h>
+
 #ifdef CONFIG_ESP_SPIRAM
 #include <zephyr/multi_heap/shared_multi_heap.h>
 #endif
@@ -21,6 +23,14 @@ LOG_MODULE_REGISTER(uart_bridge, LOG_LEVEL_INF);
 #define UART_RX_IDLE_FLUSH_MS 8
 #define UART_RX_BUSY_RETRY_MS 2
 #define UART_RX_NOLINK_RETRY_MS 5
+/*
+ * The free space the chip reports can lag behind what was just written, and
+ * bytes written to a full TX FIFO vanish without an error. So refill only when
+ * few bytes are left, and leave room for a second refill based on a stale count.
+ */
+#define UART_TX_REFILL_LEVEL CONFIG_UART_ESP32_TX_FIFO_THRESH
+#define UART_TX_REFILL_MAX 48
+BUILD_ASSERT(UART_TX_REFILL_LEVEL + 2 * UART_TX_REFILL_MAX <= SOC_UART_FIFO_LEN);
 
 static const struct device *const uart_dev = DEVICE_DT_GET(UART_BRIDGE_NODE);
 
@@ -145,79 +155,97 @@ static void rx_flush_handler(struct k_work *work)
 	}
 }
 
+static void uart_isr_errors(const struct device *dev)
+{
+	/* Also clears the flags, which otherwise keep the IRQ pending */
+	int line_err = uart_err_check(dev);
+
+	if (line_err <= 0) {
+		return;
+	}
+
+	k_spinlock_key_t key = k_spin_lock(&stats_lock);
+
+	if (line_err & UART_ERROR_OVERRUN) {
+		stats.rx_overruns++;
+	}
+	if (line_err & (UART_ERROR_FRAMING | UART_ERROR_PARITY | UART_BREAK)) {
+		stats.rx_line_errs++;
+	}
+	k_spin_unlock(&stats_lock, key);
+}
+
+/* At most one refill per interrupt, see UART_TX_REFILL_MAX */
+static void uart_isr_tx(const struct device *dev)
+{
+	uint8_t buf[UART_TX_REFILL_MAX];
+
+	if (!uart_irq_tx_ready(dev) ||
+	    uart_ll_get_txfifo_len(UART_LL_GET_HW(0)) < SOC_UART_FIFO_LEN - UART_TX_REFILL_LEVEL) {
+		return;
+	}
+
+	uint32_t len = ring_buf_peek(&uart_tx_rb, buf, sizeof(buf));
+
+	if (len > 0U) {
+		int sent = uart_fifo_fill(dev, buf, len);
+
+		if (sent > 0) {
+			ring_buf_get(&uart_tx_rb, buf, (uint32_t)sent);
+			k_spinlock_key_t key = k_spin_lock(&stats_lock);
+
+			stats.tx_bytes += (uint32_t)sent;
+			k_spin_unlock(&stats_lock, key);
+		}
+	}
+
+	if (ring_buf_is_empty(&uart_tx_rb)) {
+		uart_irq_tx_disable(dev);
+	}
+}
+
+static void uart_isr_rx(const struct device *dev)
+{
+	uint8_t buf[64];
+	int recv_len = uart_fifo_read(dev, buf, sizeof(buf));
+
+	if (recv_len <= 0) {
+		return;
+	}
+
+	uint32_t put = ring_buf_put(&uart_rx_rb, buf, (uint32_t)recv_len);
+	uint32_t used = ring_buf_size_get(&uart_rx_rb);
+	k_spinlock_key_t key = k_spin_lock(&stats_lock);
+
+	if (!psram_rx_active && used > rx_peak_used) {
+		rx_peak_used = used;
+	}
+	stats.rx_bytes += put;
+	if (put < (uint32_t)recv_len) {
+		stats.rx_drops += ((uint32_t)recv_len - put);
+	}
+	k_spin_unlock(&stats_lock, key);
+
+	if (atomic_get(&rx_backlogged)) {
+		/* No-op while the retry is already pending */
+		k_work_schedule_for_queue(&uart_wq, &rx_flush_work, K_MSEC(UART_RX_BUSY_RETRY_MS));
+	} else if (used >= UART_BLE_CHUNK_MAX) {
+		k_work_reschedule_for_queue(&uart_wq, &rx_flush_work, K_NO_WAIT);
+	} else {
+		k_work_reschedule_for_queue(&uart_wq, &rx_flush_work,
+					    K_MSEC(UART_RX_IDLE_FLUSH_MS));
+	}
+}
+
 static void uart_isr(const struct device *dev, void *user_data)
 {
 	ARG_UNUSED(user_data);
 
 	uart_irq_update(dev);
-	while (uart_irq_is_pending(dev)) {
-		/* Also clears the flags, which otherwise keep the IRQ pending */
-		int line_err = uart_err_check(dev);
-
-		if (line_err > 0) {
-			k_spinlock_key_t key = k_spin_lock(&stats_lock);
-
-			if (line_err & UART_ERROR_OVERRUN) {
-				stats.rx_overruns++;
-			}
-			if (line_err & (UART_ERROR_FRAMING | UART_ERROR_PARITY | UART_BREAK)) {
-				stats.rx_line_errs++;
-			}
-			k_spin_unlock(&stats_lock, key);
-		}
-
-		if (uart_irq_rx_ready(dev)) {
-			uint8_t buf[64];
-			int recv_len = uart_fifo_read(dev, buf, sizeof(buf));
-
-			if (recv_len > 0) {
-				uint32_t put = ring_buf_put(&uart_rx_rb, buf, (uint32_t)recv_len);
-				uint32_t used = ring_buf_size_get(&uart_rx_rb);
-				k_spinlock_key_t key = k_spin_lock(&stats_lock);
-
-				if (!psram_rx_active && used > rx_peak_used) {
-					rx_peak_used = used;
-				}
-				stats.rx_bytes += put;
-				if (put < (uint32_t)recv_len) {
-					stats.rx_drops += ((uint32_t)recv_len - put);
-				}
-				k_spin_unlock(&stats_lock, key);
-
-				if (atomic_get(&rx_backlogged)) {
-					/* No-op while the retry is already pending */
-					k_work_schedule_for_queue(&uart_wq, &rx_flush_work,
-								  K_MSEC(UART_RX_BUSY_RETRY_MS));
-				} else if (used >= UART_BLE_CHUNK_MAX) {
-					k_work_reschedule_for_queue(&uart_wq, &rx_flush_work,
-								    K_NO_WAIT);
-				} else {
-					k_work_reschedule_for_queue(&uart_wq, &rx_flush_work,
-								    K_MSEC(UART_RX_IDLE_FLUSH_MS));
-				}
-			}
-		}
-
-		if (uart_irq_tx_ready(dev)) {
-			uint8_t buf[64];
-			uint32_t len = ring_buf_peek(&uart_tx_rb, buf, sizeof(buf));
-
-			if (len > 0) {
-				int sent = uart_fifo_fill(dev, buf, len);
-
-				if (sent > 0) {
-					ring_buf_get(&uart_tx_rb, buf, (uint32_t)sent);
-					k_spinlock_key_t key = k_spin_lock(&stats_lock);
-
-					stats.tx_bytes += (uint32_t)sent;
-					k_spin_unlock(&stats_lock, key);
-				}
-			}
-
-			if (ring_buf_is_empty(&uart_tx_rb)) {
-				uart_irq_tx_disable(dev);
-			}
-		}
+	uart_isr_errors(dev);
+	uart_isr_tx(dev);
+	while (uart_irq_rx_ready(dev)) {
+		uart_isr_rx(dev);
 	}
 }
 

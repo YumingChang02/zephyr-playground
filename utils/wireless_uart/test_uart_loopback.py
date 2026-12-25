@@ -83,7 +83,8 @@ def run_correctness_case(
 
     print(
         f"  [FAIL] {link.prefix}{name}: sent {len(payload)} B, got {len(rx)} B "
-        f"(first mismatch at byte {_first_diff(payload, rx)})"
+        f"(first mismatch at byte {_first_diff(payload, rx)})\n"
+        f"         {_describe_diff(payload, rx)}"
     )
     return False, elapsed
 
@@ -93,6 +94,60 @@ def _first_diff(a: bytes, b: bytes) -> int:
         if x != y:
             return i
     return min(len(a), len(b))
+
+
+def _describe_diff(sent: bytes, got: bytes) -> str:
+    """Say which bytes were lost, corrupted or extra, by realigning after each mismatch."""
+    match_len = 8  # bytes that must agree again before the streams count as realigned
+    max_shift = 2048
+    lost = corrupted = extra = 0
+    places: List[str] = []
+    n_places = 0
+    i = j = 0
+
+    while i < len(sent) and j < len(got):
+        if sent[i] == got[j]:
+            # Skip equal stretches quickly
+            step = 4096
+            while step:
+                if sent[i : i + step] == got[j : j + step]:
+                    n = min(step, len(sent) - i, len(got) - j)
+                    i += n
+                    j += n
+                    if i >= len(sent) or j >= len(got):
+                        break
+                else:
+                    step //= 2
+            continue
+
+        # Smallest realignment: skip `a` sent bytes and `b` received bytes
+        found = None
+        for b in range(0, 65):
+            probe = got[j + b : j + b + match_len]
+            if len(probe) < min(match_len, len(got) - j):
+                break
+            pos = sent.find(probe, i, i + max_shift + match_len)
+            if pos >= 0 and (found is None or max(pos - i, b) < max(found)):
+                found = (pos - i, b)
+        if found is None:
+            break
+        a, b = found
+        n_places += 1
+        if len(places) < 5:
+            what = f"{a} lost" if b == 0 else f"{a} sent/{b} received differ"
+            places.append(f"@{i}: {what}")
+        corrupted += min(a, b)
+        lost += max(0, a - b)
+        extra += max(0, b - a)
+        i += a
+        j += b
+
+    text = f"{lost} lost, {corrupted} corrupted, {extra} extra in {n_places} places"
+    if places:
+        text += f" [{'; '.join(places)}{'; ...' if n_places > len(places) else ''}]"
+    if i < len(sent) or j < len(got):
+        text += f"; not matched after byte {i}: {len(sent) - i} sent, {len(got) - j} received"
+    return text
 
 
 def run_latency_test(link: Link, pings: int, timeout_s: float) -> bool:
@@ -215,7 +270,8 @@ def run_sustained_duration_test(
     if rx != tx:
         print(
             f"  [FAIL] {link.prefix}Window={max_inflight or 'unbounded'}: sent {len(tx)} B, got {len(rx)} B "
-            f"(first mismatch at byte {_first_diff(tx, rx)})"
+            f"(first mismatch at byte {_first_diff(tx, rx)})\n"
+            f"         {_describe_diff(tx, rx)}"
         )
         return False, avg_kbps, len(rx)
 
@@ -306,7 +362,8 @@ def run_blast_test(
 
     print(
         f"  [FAIL] {link.prefix}Blast {blast_bytes} B: got {len(rx)} B "
-        f"(dropped {blast_bytes - len(rx)} B, first mismatch at byte {_first_diff(payload, rx)})"
+        f"(dropped {blast_bytes - len(rx)} B, first mismatch at byte {_first_diff(payload, rx)})\n"
+        f"         {_describe_diff(payload, rx)}"
     )
     return False
 
@@ -422,7 +479,8 @@ def run_unicode_sweep(
         if rx != payload:
             print(
                 f"  [FAIL] {link.prefix}Full {enc} sweep ({total} B): got {len(rx)} B "
-                f"(first mismatch at byte {_first_diff(payload, rx)})"
+                f"(first mismatch at byte {_first_diff(payload, rx)})\n"
+                f"         {_describe_diff(payload, rx)}"
             )
             all_ok = False
         else:
