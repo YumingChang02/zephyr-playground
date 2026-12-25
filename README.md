@@ -25,14 +25,12 @@ This repository is a unified Zephyr workspace and Python environment located at 
 │   ├── hosttools/
 │   └── setup.sh
 │
-├── ESP32-S3-GEEK/                  <-- Waveshare ESP32-S3-GEEK project (Xtensa)
-│   ├── app/
-│   │   ├── CMakeLists.txt
-│   │   ├── prj.conf
-│   │   ├── app.overlay
-│   │   └── src/
-│   │       └── main.c
-│   └── build/                      <-- Build output artifacts
+├── ESP32-S3-GEEK/                  <-- Waveshare ESP32-S3-GEEK projects (Xtensa)
+│   ├── fake_barcode/
+│   ├── static_curve/
+│   └── wireless_uart/              <-- BLE / ESP-NOW UART bridge
+│       ├── app/
+│       └── build/                  <-- Build output artifacts
 │
 ├── ESP32-C5-Zero/                  <-- Waveshare ESP32-C5-Zero project (RISC-V)
 │   ├── app/
@@ -249,6 +247,60 @@ Inside `<BOARD_DIR>`:
    uv run west espressif monitor
    ```
    *(Or generic monitor: `picocom -b 115200 /dev/ttyACM0`)*
+
+---
+
+## Wireless UART Bridge (`wuart`)
+
+Two boards replace a serial cable: bytes sent into one board's UART come out of the other's, in both directions, over **BLE** or **ESP-NOW**. A typical use is one board at the PC and one next to an SBC.
+
+| Board | Bridged UART | Pair button | Update over the radio | Details |
+|---|---|---|---|---|
+| **ESP32-S3-GEEK** | TX `GPIO 43`, RX `GPIO 44` | BOOT (`GPIO 0`) | Yes | [README](ESP32-S3-GEEK/wireless_uart/README.md) |
+| **ESP32-C5-WROOM-1-N8R8** | TX `GPIO 24`, RX `GPIO 23` | BOOT (`GPIO 28`) | Not yet | [README](ESP32-C5-WROOM-1-N8R8/wireless_uart/README.md) |
+
+Connect TX to the other device's RX, RX to its TX, and the grounds together. The pins are 3.3 V only. Run the same firmware version on both boards.
+
+### Set up a pair
+
+1. Build and flash both boards over USB (`-m` opens the shell afterwards, `Ctrl+]` exits):
+   ```bash
+   cd ~/zephyr-playground/ESP32-S3-GEEK
+   ./build.sh wireless_uart
+   ./flash.sh wireless_uart -p /dev/ttyACM0 -m
+   ```
+2. In the shell, make one board the central. The other keeps the default, peripheral:
+   ```text
+   wuart role central
+   ```
+3. On both boards, set the same mode, and the baud rate of the device wired to that board (defaults: `ble`, 115200):
+   ```text
+   wuart baud 921600
+   wuart mode espnow
+   ```
+4. Press BOOT or run `wuart pair` on both boards within 60 seconds. They reconnect by themselves from then on.
+
+Run `wuart mode` last: it restarts the board, which also applies the new role. A new baud rate applies at once.
+
+### Common commands
+
+| Command | What it does |
+|---|---|
+| `wuart status` | Show the link and current settings |
+| `wuart sec on` | Require a PIN when pairing |
+| `wuart ch <1..13>` | ESP-NOW channel, the same on both boards |
+| `wuart rate <auto\|2m\|1m\|lr>` | ESP-NOW speed; `lr` is slow but reaches furthest (S3 only) |
+| `wuart ota push` | Copy this board's firmware to the other one (S3 only; read [the steps](ESP32-S3-GEEK/wireless_uart/README.md#update-the-other-board-over-the-radio) first) |
+| `wuart unpair` | Forget the paired board |
+
+### Test the link
+
+With a USB-UART adapter on each board, test both directions:
+```bash
+cd ~/zephyr-playground
+uv run python utils/wireless_uart/test_uart_loopback.py --port /dev/ttyUSB0 --port2 /dev/ttyUSB1 --baud 921600
+```
+The test uses one baud rate for both adapters, so set both boards to it. With only one adapter, connect TX to RX on the far board and leave out `--port2`.
 
 ---
 
