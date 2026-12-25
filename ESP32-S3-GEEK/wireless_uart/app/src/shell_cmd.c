@@ -71,6 +71,7 @@ static int cmd_wuart_status(const struct shell *sh, size_t argc, char **argv)
 	shell_print(sh, "encrypted=%s", ble.encrypted ? "YES" : "NO");
 	shell_print(sh, "sec_pin=%s", cfg.pin_required ? "ON" : "OFF");
 	shell_print(sh, "tlog=%s", cfg.traffic_log ? "ON" : "OFF");
+	shell_print(sh, "loop=%s", uart_bridge_get_loopback() ? "ON" : "OFF");
 	shell_print(sh, "radio_rxq_drops=%u", ble.rxq_drops);
 	shell_print(sh, "rx_bytes=%u tx_bytes=%u rx_drops=%u tx_drops=%u",
 		    ustats.rx_bytes, ustats.tx_bytes, ustats.rx_drops, ustats.tx_drops);
@@ -221,6 +222,24 @@ static int cmd_wuart_unpair(const struct shell *sh, size_t argc, char **argv)
 		return err;
 	}
 	shell_print(sh, "OK bonds cleared");
+	return 0;
+}
+
+static int cmd_wuart_loop(const struct shell *sh, size_t argc, char **argv)
+{
+	ARG_UNUSED(argc);
+
+	if (strcmp(argv[1], "on") == 0 || strcmp(argv[1], "1") == 0) {
+		uart_bridge_set_loopback(true);
+	} else if (strcmp(argv[1], "off") == 0 || strcmp(argv[1], "0") == 0) {
+		uart_bridge_set_loopback(false);
+	} else {
+		shell_error(sh, "Usage: wuart loop <on|off>");
+		return -EINVAL;
+	}
+
+	shell_print(sh, "OK loop=%s (off after a reboot)",
+		    uart_bridge_get_loopback() ? "ON" : "OFF");
 	return 0;
 }
 
@@ -568,6 +587,8 @@ SHELL_STATIC_SUBCMD_SET_CREATE(sub_wuart,
 	SHELL_CMD_ARG(name, NULL, "Set BLE device name (reboot)", cmd_wuart_name, 2, 0),
 	SHELL_CMD_ARG(pair, NULL, "Open 60s Just Works pairing window", cmd_wuart_pair, 1, 0),
 	SHELL_CMD_ARG(unpair, NULL, "Clear stored BLE bonds", cmd_wuart_unpair, 1, 0),
+	SHELL_CMD_ARG(loop, NULL, "Echo UART0 TX to RX inside the chip, for tests <on|off>",
+		      cmd_wuart_loop, 2, 0),
 	SHELL_CMD_ARG(tlog, NULL, "Set verbose packet logging <on|off>", cmd_wuart_tlog, 2, 0),
 	SHELL_CMD_ARG(txwin, NULL, "Set & save ARQ in-flight window (1..12)", cmd_wuart_txwin, 2, 0),
 	SHELL_CMD_ARG(adapt, NULL, "Set & save tier retry thresholds <hi%> <lo%>", cmd_wuart_adapt, 3, 0),

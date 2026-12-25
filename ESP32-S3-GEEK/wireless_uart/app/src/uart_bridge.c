@@ -329,6 +329,19 @@ int uart_bridge_set_baudrate(uint32_t baudrate)
 	return 0;
 }
 
+void uart_bridge_set_loopback(bool enable)
+{
+	unsigned int key = irq_lock();
+
+	uart_ll_set_loop_back(UART_LL_GET_HW(0), enable);
+	irq_unlock(key);
+}
+
+bool uart_bridge_get_loopback(void)
+{
+	return UART_LL_GET_HW(0)->conf0.loopback != 0U;
+}
+
 size_t uart_bridge_write(const uint8_t *data, size_t len)
 {
 	if (!data || len == 0) {

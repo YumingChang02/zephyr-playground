@@ -107,7 +107,7 @@ flowchart TD
     ```bash
     uv run python utils/wireless_uart/test_uart_continuous.py /dev/ttyUSB0 /dev/ttyACM0 --baud 921600 --csv continuous.csv
     ```
-  - Correctness, latency, and sustained sweep, with the far board's TXD jumpered to RXD:
+  - Correctness, latency, and sustained sweep, with the far board's TXD jumpered to RXD. `wuart loop on` on the far board does the same inside the chip, so comparing the two shows whether the pins or wiring are at fault:
     ```bash
     uv run python utils/wireless_uart/test_uart_loopback.py --port /dev/ttyUSB0 --baud 921600 --csv loopback.csv
     ```

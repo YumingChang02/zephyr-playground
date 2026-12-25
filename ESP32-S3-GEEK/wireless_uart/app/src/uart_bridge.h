@@ -1,6 +1,7 @@
 #ifndef UART_BRIDGE_H_
 #define UART_BRIDGE_H_
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -30,6 +31,12 @@ int uart_bridge_init(uint32_t baudrate, uart_bridge_rx_cb_t rx_cb);
  * @brief Dynamically update hardware UART0 baud rate at runtime.
  */
 int uart_bridge_set_baudrate(uint32_t baudrate);
+
+/**
+ * @brief Connect UART0 TX to RX inside the chip, ignoring the RX pin (link tests).
+ */
+void uart_bridge_set_loopback(bool enable);
+bool uart_bridge_get_loopback(void);
 
 /**
  * @brief Queue bytes received from BLE to be transmitted on hardware UART0.
