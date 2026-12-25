@@ -92,6 +92,8 @@ static const uint8_t bcast_mac[ESP_NOW_ETH_ALEN] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF
 
 K_MSGQ_DEFINE(enow_rx_msgq, sizeof(struct enow_rx_msg), ENOW_RX_QUEUE_LEN, 4);
 static atomic_t rxq_drops;
+static atomic_t radio_sent;
+static atomic_t radio_noack;
 
 /*
  * All link and pairing state below is owned by enow_wq. Other threads only read
@@ -881,7 +883,10 @@ static void espnow_recv_cb(const esp_now_recv_info_t *info, const uint8_t *data,
 static void espnow_send_cb(const esp_now_send_info_t *tx_info, esp_now_send_status_t status)
 {
 	ARG_UNUSED(tx_info);
-	ARG_UNUSED(status);
+	atomic_inc(&radio_sent);
+	if (status != ESP_NOW_SEND_SUCCESS) {
+		atomic_inc(&radio_noack);
+	}
 }
 
 /* ---- Commands from the shell, menu and buttons ---- */
@@ -1113,6 +1118,8 @@ void espnow_uart_get_status(struct ble_uart_status *out)
 	out->display_pin = display_pin;
 	out->has_bond = peer_known;
 	out->rxq_drops = (uint32_t)atomic_get(&rxq_drops);
+	out->radio_sent = (uint32_t)atomic_get(&radio_sent);
+	out->radio_noack = (uint32_t)atomic_get(&radio_noack);
 	out->mtu = ENOW_PKT_MAX;
 	out->encrypted = peer_known && peer_encrypted;
 	out->rssi = (int8_t)peer_rssi();

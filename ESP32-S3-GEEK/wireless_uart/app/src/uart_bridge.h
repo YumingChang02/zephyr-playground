@@ -38,6 +38,15 @@ int uart_bridge_set_baudrate(uint32_t baudrate);
 void uart_bridge_set_loopback(bool enable);
 bool uart_bridge_get_loopback(void);
 
+/** Longest UART0 RX filter: must stay well under one bit (500 ns at 2 Mbaud). */
+#define UART_BRIDGE_FILTER_MAX_NS 300U
+
+/**
+ * @brief Ignore pulses on UART0 RX shorter than this many ns; 0 turns the filter off.
+ */
+int uart_bridge_set_filter(uint32_t ns);
+uint32_t uart_bridge_get_filter(void);
+
 /**
  * @brief Queue bytes received from BLE to be transmitted on hardware UART0.
  *

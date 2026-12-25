@@ -72,7 +72,12 @@ static int cmd_wuart_status(const struct shell *sh, size_t argc, char **argv)
 	shell_print(sh, "sec_pin=%s", cfg.pin_required ? "ON" : "OFF");
 	shell_print(sh, "tlog=%s", cfg.traffic_log ? "ON" : "OFF");
 	shell_print(sh, "loop=%s", uart_bridge_get_loopback() ? "ON" : "OFF");
+	shell_print(sh, "filter=%u", uart_bridge_get_filter());
 	shell_print(sh, "radio_rxq_drops=%u", ble.rxq_drops);
+	if (cfg.transport == APP_TRANSPORT_ESPNOW) {
+		shell_print(sh, "radio_sent=%u radio_noack=%u", ble.radio_sent,
+			    ble.radio_noack);
+	}
 	shell_print(sh, "rx_bytes=%u tx_bytes=%u rx_drops=%u tx_drops=%u",
 		    ustats.rx_bytes, ustats.tx_bytes, ustats.rx_drops, ustats.tx_drops);
 	shell_print(sh, "rx_overruns=%u rx_line_errs=%u", ustats.rx_overruns,
@@ -240,6 +245,28 @@ static int cmd_wuart_loop(const struct shell *sh, size_t argc, char **argv)
 
 	shell_print(sh, "OK loop=%s (off after a reboot)",
 		    uart_bridge_get_loopback() ? "ON" : "OFF");
+	return 0;
+}
+
+static int cmd_wuart_filter(const struct shell *sh, size_t argc, char **argv)
+{
+	ARG_UNUSED(argc);
+	char *end;
+	unsigned long ns = strtoul(argv[1], &end, 10);
+
+	if (end == argv[1] || *end != '\0' || ns > UART_BRIDGE_FILTER_MAX_NS) {
+		shell_error(sh, "Usage: wuart filter <0..%u> (ns, 0=off)",
+			    UART_BRIDGE_FILTER_MAX_NS);
+		return -EINVAL;
+	}
+
+	int err = uart_bridge_set_filter((uint32_t)ns);
+
+	if (err) {
+		shell_error(sh, "uart_bridge_set_filter failed: %d", err);
+		return err;
+	}
+	shell_print(sh, "OK filter=%u ns (off after a reboot)", uart_bridge_get_filter());
 	return 0;
 }
 
@@ -589,6 +616,8 @@ SHELL_STATIC_SUBCMD_SET_CREATE(sub_wuart,
 	SHELL_CMD_ARG(unpair, NULL, "Clear stored BLE bonds", cmd_wuart_unpair, 1, 0),
 	SHELL_CMD_ARG(loop, NULL, "Echo UART0 TX to RX inside the chip, for tests <on|off>",
 		      cmd_wuart_loop, 2, 0),
+	SHELL_CMD_ARG(filter, NULL, "Ignore pulses on UART0 RX shorter than <0..300> ns",
+		      cmd_wuart_filter, 2, 0),
 	SHELL_CMD_ARG(tlog, NULL, "Set verbose packet logging <on|off>", cmd_wuart_tlog, 2, 0),
 	SHELL_CMD_ARG(txwin, NULL, "Set & save ARQ in-flight window (1..12)", cmd_wuart_txwin, 2, 0),
 	SHELL_CMD_ARG(adapt, NULL, "Set & save tier retry thresholds <hi%> <lo%>", cmd_wuart_adapt, 3, 0),

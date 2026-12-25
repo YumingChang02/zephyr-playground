@@ -9,6 +9,7 @@
 #include <zephyr/logging/log.h>
 #include <zephyr/sys/ring_buffer.h>
 
+#include <esp_clk_tree.h>
 #include <hal/uart_ll.h>
 
 #ifdef CONFIG_ESP_SPIRAM
@@ -50,6 +51,7 @@ static uint8_t psram_rx_buf[CONFIG_APP_UART_PSRAM_RB_SIZE]
 static K_MUTEX_DEFINE(psram_rx_lock);
 
 static struct k_spinlock stats_lock;
+static uint32_t filter_ns;
 static uart_bridge_rx_cb_t app_rx_cb;
 static struct uart_bridge_stats stats;
 static uint32_t rx_peak_used;
@@ -304,6 +306,22 @@ int uart_bridge_init(uint32_t baudrate, uart_bridge_rx_cb_t rx_cb)
 	return 0;
 }
 
+/* Set the glitch filter length, which the chip counts in cycles of the UART clock */
+static void apply_filter(void)
+{
+	uart_dev_t *hw = UART_LL_GET_HW(0);
+	uint32_t sclk_hz = 0;
+
+	esp_clk_tree_src_get_freq_hz((soc_module_clk_t)UART_SCLK_DEFAULT,
+				     ESP_CLK_TREE_SRC_FREQ_PRECISION_CACHED, &sclk_hz);
+
+	unsigned int key = irq_lock();
+
+	uart_ll_set_glitch_filt_thrd(hw, filter_ns, sclk_hz);
+	uart_ll_enable_glitch_filt(hw, filter_ns > 0U);
+	irq_unlock(key);
+}
+
 int uart_bridge_set_baudrate(uint32_t baudrate)
 {
 	struct uart_config cfg;
@@ -325,6 +343,8 @@ int uart_bridge_set_baudrate(uint32_t baudrate)
 		return err;
 	}
 
+	/* The baud rate can change the clock divider the filter counts in */
+	apply_filter();
 	LOG_INF("UART0 baud rate updated to %u", baudrate);
 	return 0;
 }
@@ -340,6 +360,21 @@ void uart_bridge_set_loopback(bool enable)
 bool uart_bridge_get_loopback(void)
 {
 	return UART_LL_GET_HW(0)->conf0.loopback != 0U;
+}
+
+int uart_bridge_set_filter(uint32_t ns)
+{
+	if (ns > UART_BRIDGE_FILTER_MAX_NS) {
+		return -EINVAL;
+	}
+	filter_ns = ns;
+	apply_filter();
+	return 0;
+}
+
+uint32_t uart_bridge_get_filter(void)
+{
+	return filter_ns;
 }
 
 size_t uart_bridge_write(const uint8_t *data, size_t len)

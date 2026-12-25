@@ -33,6 +33,8 @@ struct ble_uart_status {
 	int8_t rssi; /* ESP-NOW: smoothed peer signal in dBm, 0 = unknown */
 	const char *rate; /* ESP-NOW: current send rate */
 	uint32_t rxq_drops; /* ESP-NOW frames lost to a full receive queue */
+	uint32_t radio_sent; /* ESP-NOW frames the radio finished sending */
+	uint32_t radio_noack; /* Of those, not acknowledged after the radio's own retries */
 	enum wuart_pin_ui_mode pin_mode;
 	uint32_t display_pin;
 };
