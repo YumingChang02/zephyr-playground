@@ -100,13 +100,13 @@ From `ESP32-C5-LCD-147/`:
 
 ```bash
 # Build (sysbuild + MCUboot signed OTA image)
-./build_ota.sh passive_reduce -p
+./build.sh passive_reduce --ota -p
 
 # Incremental build
-./build_ota.sh passive_reduce
+./build.sh passive_reduce --ota
 
-# Flash via west
-west flash -d passive_reduce/build
+# Flash over USB
+./flash.sh passive_reduce
 
 # Over-the-air update (once device is on Wi-Fi)
 ESP32_IP=<device-ip> ./ota.sh passive_reduce

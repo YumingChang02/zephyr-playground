@@ -68,12 +68,12 @@ From the workspace root or the project directory:
 ```bash
 cd /home/markchang/zephyr-playground/ESP32-C6-ePaper-1.54
 
-# Build firmware:
-uv run west build -p always -b esp32c6_devkitc/esp32c6/hpcore app
+# Build firmware (with the MCUboot bootloader; add --ota to print the OTA image path):
+./build.sh
 
 # Flash to the connected board:
-uv run west flash
+./flash.sh
 
 # Serial monitor:
-uv run west espressif monitor
+uv run west espressif monitor -d static_curve/build
 ```
