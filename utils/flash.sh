@@ -105,5 +105,13 @@ echo "Flashing ${BUILD}"
 uv run west flash -d "${REPO_ROOT}/${BUILD}" "${FLASH_ARGS[@]}"
 
 if [[ "${MONITOR}" -eq 1 ]]; then
-	exec uv run west espressif monitor -d "${REPO_ROOT}/${BUILD}" "${MONITOR_ARGS[@]}"
+	# The monitor has no build directory option (its -d is address decoding):
+	# it uses the build it is started from.
+	cd "${REPO_ROOT}/${BUILD}"
+	# A USB port can vanish for a moment while the board restarts.
+	for ((i = 0; i < 50; i++)); do
+		[[ -z "${PORT}" || -e "${PORT}" ]] && break
+		sleep 0.2
+	done
+	exec uv run west espressif monitor "${MONITOR_ARGS[@]}"
 fi

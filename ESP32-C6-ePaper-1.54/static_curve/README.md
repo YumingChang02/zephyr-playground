@@ -74,6 +74,6 @@ cd /home/markchang/zephyr-playground/ESP32-C6-ePaper-1.54
 # Flash to the connected board:
 ./flash.sh
 
-# Serial monitor:
-uv run west espressif monitor -d static_curve/build
+# Or flash and open the serial monitor:
+./flash.sh -m
 ```

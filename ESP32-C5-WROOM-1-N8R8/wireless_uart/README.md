@@ -23,7 +23,7 @@ Board target: `esp32c5_devkitc/esp32c5/hpcore` (ESP32-C5-DevKitC-1 or a bare mod
 cd ~/zephyr-playground/ESP32-C5-WROOM-1-N8R8/wireless_uart
 uv run west build -p always -b esp32c5_devkitc/esp32c5/hpcore -d build app
 uv run west flash -d build
-uv run west espressif monitor -d build
+uv run west espressif monitor
 ```
 
 With the optional LCD and switch (check the pins in `app/lcd.overlay` first):

@@ -15,13 +15,13 @@ Bidirectional wireless UART bridge for the **Waveshare ESP32-S3-GEEK** (`esp32s3
 cd ~/zephyr-playground/ESP32-S3-GEEK/wireless_uart
 uv run west build -p always --sysbuild -b esp32s3_geek/esp32s3/procpu -d build app
 uv run west flash -d build
-uv run west espressif monitor -d build
+uv run west espressif monitor
 ```
 
 `--sysbuild` adds the MCUboot bootloader that updates over the radio need. Settings and pairing survive the change. Without it the firmware works the same but has no `wuart ota`.
 
 ## Quick Start
-1. Open the USB-ACM shell (`uv run west espressif monitor -d build`) and configure `wuart role <central|peripheral>`, `wuart baud <rate>`, and `wuart mode <ble|espnow>`.
+1. Open the USB-ACM shell (`uv run west espressif monitor`) and configure `wuart role <central|peripheral>`, `wuart baud <rate>`, and `wuart mode <ble|espnow>`.
 2. Press `GPIO 0` (`BOOT`) or run `wuart pair` on both peers to pair/discover. They will bond/save and auto-connect on future boots.
 
 ## Update the Other Board over the Radio
