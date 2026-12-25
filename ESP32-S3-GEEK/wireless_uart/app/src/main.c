@@ -5,6 +5,9 @@
 #include "menu_ui.h"
 #include "switch_input.h"
 #include "uart_bridge.h"
+#ifdef CONFIG_APP_OTA
+#include "wuart_ota.h"
+#endif
 
 #include <zephyr/device.h>
 #include <zephyr/drivers/gpio.h>
@@ -98,6 +101,23 @@ static int init_trigger_button(void)
 	return 0;
 }
 
+#ifdef CONFIG_APP_OTA
+/* Unencrypted links are not proof of who is sending, so they need an explicit opt-in */
+static bool ota_allowed(void)
+{
+	struct app_config_data cfg;
+	struct ble_uart_status st;
+
+	app_config_get(&cfg);
+	if (active_transport == APP_TRANSPORT_ESPNOW) {
+		espnow_uart_get_status(&st);
+	} else {
+		ble_uart_get_status(&st);
+	}
+	return st.encrypted || cfg.ota_open;
+}
+#endif
+
 static int32_t step_ema_q8(int32_t ema_q8, int32_t inst_q8, int32_t win_s)
 {
 	int32_t diff = inst_q8 - ema_q8;
@@ -136,6 +156,9 @@ int main(void)
 	app_config_get(&cfg);
 	active_transport = cfg.transport;
 
+#ifdef CONFIG_APP_OTA
+	wuart_ota_init(ota_allowed);
+#endif
 	lcd_ui_init();
 
 	err = uart_bridge_init(cfg.uart_baudrate, on_uart0_rx);
@@ -253,6 +276,13 @@ int main(void)
 			ble_uart_adapt_step(fast_loss_pct, slow_loss_pct);
 		}
 
+#ifdef CONFIG_APP_OTA
+		struct wuart_ota_status ota;
+
+		wuart_ota_poll(ble.ready);
+		wuart_ota_get_status(&ota);
+#endif
+
 		uint8_t buf_pct = ustats.rx_buf_pct;
 
 		struct lcd_ui_state ui_state = {
@@ -275,6 +305,10 @@ int main(void)
 			.pkt_size = ble.pkt_size,
 			.fec_tier = ble.fec_tier,
 			.fec_n = ble.fec_n,
+#ifdef CONFIG_APP_OTA
+			.ota_active = ota.sending || ota.receiving,
+			.ota_pct = ota.pct,
+#endif
 		};
 
 		menu_ui_sync_pin_mode(ble.pin_mode);

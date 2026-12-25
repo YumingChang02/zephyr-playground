@@ -154,6 +154,28 @@ static int app_settings_set(const char *name, size_t len,
 		return rc < 0 ? rc : 0;
 	}
 
+	if (strcmp(name, "rate") == 0 && len == sizeof(uint8_t)) {
+		uint8_t val = 0;
+
+		rc = read_cb(cb_arg, &val, sizeof(val));
+		if (rc >= 0 && val <= APP_ENOW_RATE_LR) {
+			current_cfg.enow_rate = (enum app_enow_rate)val;
+		}
+		k_mutex_unlock(&cfg_lock);
+		return rc < 0 ? rc : 0;
+	}
+
+	if (strcmp(name, "otaopen") == 0 && len == sizeof(uint8_t)) {
+		uint8_t val = 0;
+
+		rc = read_cb(cb_arg, &val, sizeof(val));
+		if (rc >= 0) {
+			current_cfg.ota_open = (val != 0);
+		}
+		k_mutex_unlock(&cfg_lock);
+		return rc < 0 ? rc : 0;
+	}
+
 	if (strcmp(name, "enow_mac") == 0 && len == 6) {
 		rc = read_cb(cb_arg, enow_bond_mac, 6);
 		if (rc >= 0) {
@@ -315,6 +337,22 @@ int app_config_save(const struct app_config_data *cfg)
 	err = settings_save_one("wuart/pinreq", &pinreq_val, sizeof(pinreq_val));
 	if (err) {
 		LOG_ERR("Failed to save pin_required: %d", err);
+		return err;
+	}
+
+	uint8_t rate_val = (uint8_t)cfg->enow_rate;
+
+	err = settings_save_one("wuart/rate", &rate_val, sizeof(rate_val));
+	if (err) {
+		LOG_ERR("Failed to save enow_rate: %d", err);
+		return err;
+	}
+
+	uint8_t open_val = cfg->ota_open ? 1 : 0;
+
+	err = settings_save_one("wuart/otaopen", &open_val, sizeof(open_val));
+	if (err) {
+		LOG_ERR("Failed to save ota_open: %d", err);
 		return err;
 	}
 

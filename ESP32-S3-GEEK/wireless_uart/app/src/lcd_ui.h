@@ -27,6 +27,8 @@ struct lcd_ui_state {
 	uint16_t pkt_size;
 	uint8_t fec_tier;
 	uint8_t fec_n;
+	bool ota_active;
+	uint8_t ota_pct;
 };
 
 #define LCD_MENU_MAX_ROWS 5

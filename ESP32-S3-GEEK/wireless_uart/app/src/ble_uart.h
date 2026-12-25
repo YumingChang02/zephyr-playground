@@ -29,6 +29,9 @@ struct ble_uart_status {
 	uint8_t fec_tier;
 	uint8_t fec_n;
 	uint8_t retry_pct;
+	bool encrypted; /* link traffic is encrypted */
+	int8_t rssi; /* ESP-NOW: smoothed peer signal in dBm, 0 = unknown */
+	const char *rate; /* ESP-NOW: current send rate */
 	uint32_t rxq_drops; /* ESP-NOW frames lost to a full receive queue */
 	enum wuart_pin_ui_mode pin_mode;
 	uint32_t display_pin;

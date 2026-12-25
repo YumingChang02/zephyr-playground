@@ -639,6 +639,8 @@ int ble_uart_init(enum app_ble_role role, const char *device_name, ble_uart_rx_c
 		.retx_timeout_ms = get_retx_timeout_ms,
 		.on_give_up = ble_arq_on_give_up,
 		.on_rx_data = ble_arq_on_rx_data,
+		.max_fec_tier = 3U,
+		.max_pkt_tier = 3U,
 		.tag = "BLE",
 		/* BT host never blocks for buffers on the system workqueue */
 		.wq = &k_sys_work_q,
@@ -769,6 +771,7 @@ void ble_uart_get_status(struct ble_uart_status *out)
 		bt_addr_le_to_str(bt_conn_get_dst(active_conn),
 				  out->peer_addr, sizeof(out->peer_addr));
 		out->mtu = bt_gatt_get_mtu(active_conn);
+		out->encrypted = bt_conn_get_security(active_conn) >= BT_SECURITY_L2;
 		wuart_arq_fill_status(&out->pkt_tier, &out->pkt_size,
 				      &out->fec_tier, &out->fec_n, &out->retry_pct);
 	} else {

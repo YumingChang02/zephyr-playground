@@ -2,12 +2,22 @@
 #include "ble_uart.h"
 #include "espnow_uart.h"
 #include "uart_bridge.h"
+#ifdef CONFIG_APP_OTA
+#include "wuart_ota.h"
+#endif
 
 #include <stdlib.h>
 #include <string.h>
 #include <zephyr/kernel.h>
 #include <zephyr/shell/shell.h>
 #include <zephyr/sys/reboot.h>
+
+static const char *const rate_names[] = {
+	[APP_ENOW_RATE_AUTO] = "auto",
+	[APP_ENOW_RATE_2M] = "2m",
+	[APP_ENOW_RATE_1M] = "1m",
+	[APP_ENOW_RATE_LR] = "lr",
+};
 
 static int cmd_wuart_status(const struct shell *sh, size_t argc, char **argv)
 {
@@ -34,6 +44,10 @@ static int cmd_wuart_status(const struct shell *sh, size_t argc, char **argv)
 	shell_print(sh, "channel=%u",
 		    cfg.transport == APP_TRANSPORT_ESPNOW ? espnow_uart_get_channel()
 							  : cfg.wifi_channel);
+	if (cfg.transport == APP_TRANSPORT_ESPNOW) {
+		shell_print(sh, "rate=%s (now %s)", rate_names[cfg.enow_rate], ble.rate);
+		shell_print(sh, "rssi=%d", ble.rssi);
+	}
 	shell_print(sh, "role=%s", cfg.role == APP_BLE_ROLE_CENTRAL ? "Central" : "Peripheral");
 	shell_print(sh, "baud=%u", cfg.uart_baudrate);
 	shell_print(sh, "name=%s", cfg.device_name);
@@ -54,6 +68,7 @@ static int cmd_wuart_status(const struct shell *sh, size_t argc, char **argv)
 	shell_print(sh, "peer=%s", ble.peer_addr);
 	shell_print(sh, "bonded=%s", ble.bonded_addr);
 	shell_print(sh, "pairing=%s", ble.pairing_open ? "OPEN" : "Closed");
+	shell_print(sh, "encrypted=%s", ble.encrypted ? "YES" : "NO");
 	shell_print(sh, "sec_pin=%s", cfg.pin_required ? "ON" : "OFF");
 	shell_print(sh, "tlog=%s", cfg.traffic_log ? "ON" : "OFF");
 	shell_print(sh, "radio_rxq_drops=%u", ble.rxq_drops);
@@ -356,6 +371,122 @@ static int cmd_wuart_channel(const struct shell *sh, size_t argc, char **argv)
 	return 0;
 }
 
+static int cmd_wuart_rate(const struct shell *sh, size_t argc, char **argv)
+{
+	ARG_UNUSED(argc);
+	struct app_config_data cfg;
+
+	for (size_t i = 0; i < ARRAY_SIZE(rate_names); i++) {
+		if (strcmp(argv[1], rate_names[i]) != 0) {
+			continue;
+		}
+		app_config_get(&cfg);
+		cfg.enow_rate = (enum app_enow_rate)i;
+		int err = app_config_save(&cfg);
+
+		if (err) {
+			shell_error(sh, "app_config_save failed: %d", err);
+			return err;
+		}
+		if (cfg.transport == APP_TRANSPORT_ESPNOW) {
+			espnow_uart_set_rate(cfg.enow_rate);
+		}
+		shell_print(sh, "OK rate=%s", rate_names[i]);
+		return 0;
+	}
+	shell_error(sh, "Usage: wuart rate <auto|2m|1m|lr>");
+	return -EINVAL;
+}
+
+#ifdef CONFIG_APP_OTA
+static int cmd_ota_push(const struct shell *sh, size_t argc, char **argv)
+{
+	ARG_UNUSED(argc);
+	ARG_UNUSED(argv);
+	int err = wuart_ota_push();
+
+	if (err == -EPERM) {
+		shell_error(sh, "This firmware is still on trial; wait for its own link first");
+	} else if (err) {
+		shell_error(sh, "An update is already running");
+	} else {
+		shell_print(sh, "OK sending own firmware to the peer (see log or wuart ota status)");
+	}
+	return err;
+}
+
+static int cmd_ota_abort(const struct shell *sh, size_t argc, char **argv)
+{
+	ARG_UNUSED(argc);
+	ARG_UNUSED(argv);
+	wuart_ota_abort();
+	shell_print(sh, "OK aborting");
+	return 0;
+}
+
+static int cmd_ota_status(const struct shell *sh, size_t argc, char **argv)
+{
+	ARG_UNUSED(argc);
+	ARG_UNUSED(argv);
+	struct wuart_ota_status st;
+
+	wuart_ota_get_status(&st);
+	if (!st.sending) {
+		wuart_ota_query_peer();
+		for (int i = 0; i < 20; i++) {
+			k_msleep(100);
+			wuart_ota_get_status(&st);
+			if (st.peer_known) {
+				break;
+			}
+		}
+	}
+	shell_print(sh, "local=%s id=%08x%s", st.version, st.crc, st.on_trial ? " (trial)" : "");
+	if (st.peer_known) {
+		shell_print(sh, "peer=%s id=%08x%s%s", st.peer_version, st.peer_crc,
+			    st.peer_on_trial ? " (trial)" : "",
+			    st.peer_crc != 0U && st.peer_crc == st.crc ? " (same firmware)" : "");
+	} else {
+		shell_print(sh, "peer=unknown");
+	}
+	if (st.sending || st.receiving) {
+		shell_print(sh, "%s %u%%", st.sending ? "sending" : "receiving", st.pct);
+	}
+	shell_print(sh, "last=%s", st.result);
+	return 0;
+}
+
+static int cmd_ota_allow(const struct shell *sh, size_t argc, char **argv)
+{
+	ARG_UNUSED(argc);
+	struct app_config_data cfg;
+	bool on = strcmp(argv[1], "on") == 0;
+
+	if (!on && strcmp(argv[1], "off") != 0) {
+		shell_error(sh, "Usage: wuart ota allow <on|off>");
+		return -EINVAL;
+	}
+	app_config_get(&cfg);
+	cfg.ota_open = on;
+	int err = app_config_save(&cfg);
+
+	if (err) {
+		shell_error(sh, "app_config_save failed: %d", err);
+		return err;
+	}
+	shell_print(sh, "OK updates over an unencrypted link: %s", on ? "allowed" : "refused");
+	return 0;
+}
+
+SHELL_STATIC_SUBCMD_SET_CREATE(sub_ota,
+	SHELL_CMD_ARG(push, NULL, "Install this board's firmware on the peer", cmd_ota_push, 1, 0),
+	SHELL_CMD_ARG(status, NULL, "Show progress and both firmware versions", cmd_ota_status, 1, 0),
+	SHELL_CMD_ARG(abort, NULL, "Stop a running push", cmd_ota_abort, 1, 0),
+	SHELL_CMD_ARG(allow, NULL, "Accept updates without encryption <on|off>", cmd_ota_allow, 2, 0),
+	SHELL_SUBCMD_SET_END
+);
+#endif
+
 static int cmd_wuart_sec(const struct shell *sh, size_t argc, char **argv)
 {
 	ARG_UNUSED(argc);
@@ -426,6 +557,9 @@ SHELL_STATIC_SUBCMD_SET_CREATE(sub_wuart,
 	SHELL_CMD_ARG(baud, NULL, "Set & save UART0 baud rate (1200..2000000)", cmd_wuart_baud, 2, 0),
 	SHELL_CMD_ARG(mode, NULL, "Set transport <ble|espnow> and reboot", cmd_wuart_mode, 2, 0),
 	SHELL_CMD_ARG(ch, NULL, "Set & save ESP-NOW Wi-Fi channel (1..13)", cmd_wuart_channel, 2, 0),
+	SHELL_CMD_ARG(rate, NULL, "Set & save ESP-NOW send rate <auto|2m|1m|lr>", cmd_wuart_rate, 2, 0),
+	COND_CODE_1(CONFIG_APP_OTA,
+		    (SHELL_CMD(ota, &sub_ota, "Update the peer over the radio", NULL),), ())
 	SHELL_CMD_ARG(sec, NULL, "Require random PIN pairing <on|off>", cmd_wuart_sec, 2, 0),
 	SHELL_CMD_ARG(passkey, NULL, "Enter 6-digit pairing PIN <000000..999999>", cmd_wuart_passkey, 2, 0),
 	SHELL_CMD_ARG(role, NULL, "Set role <central|peripheral> (reboot)", cmd_wuart_role, 2, 0),

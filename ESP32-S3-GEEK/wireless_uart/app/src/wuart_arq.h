@@ -10,6 +10,7 @@
 #define WUART_PKT_DATA 0x01U
 #define WUART_PKT_ACK 0x02U
 #define WUART_PKT_FEC 0x03U
+#define WUART_PKT_OOB 0x04U /* like DATA, but not part of the UART stream */
 #define WUART_FLAG_ACK 0x80U
 #define WUART_HDR_SIZE 8U
 #define WUART_ARQ_PKT_MAX 250U
@@ -23,6 +24,10 @@ struct wuart_arq_ops {
 	uint32_t (*retx_timeout_ms)(void);
 	void (*on_give_up)(void);
 	void (*on_rx_data)(const uint8_t *data, size_t len);
+	/* Optional: move to a slower (or faster) radio rate; false if not appropriate */
+	bool (*rate_step)(bool slower);
+	uint8_t max_fec_tier; /* highest tiers the adaptation may use */
+	uint8_t max_pkt_tier;
 	const char *tag;
 	struct k_work_q *wq; /* runs ACK, retransmit, FEC-flush and requeue work */
 };
@@ -32,6 +37,16 @@ void wuart_arq_reset(void);
 void wuart_arq_on_ready(void);
 void wuart_arq_on_rx_frame(const uint8_t *raw, size_t raw_len);
 int wuart_arq_send(const uint8_t *data, size_t len);
+
+/*
+ * Out-of-band messages share the reliable, ordered window with UART data but reach
+ * the peer's OOB callback instead of its UART. Unlike UART data they are dropped,
+ * not requeued, when the link restarts. The callback runs in the radio receive
+ * path and must not block.
+ */
+typedef void (*wuart_arq_oob_cb_t)(const uint8_t *data, size_t len);
+void wuart_arq_set_oob_cb(wuart_arq_oob_cb_t cb);
+int wuart_arq_send_oob(const uint8_t *data, size_t len);
 size_t wuart_arq_max_payload(void);
 
 int wuart_arq_set_tx_win(uint8_t win);

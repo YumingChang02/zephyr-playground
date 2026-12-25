@@ -20,11 +20,17 @@ LOG_MODULE_REGISTER(espnow_uart, LOG_LEVEL_INF);
 #define ENOW_PKT_SYNC 0x16U
 #define ENOW_PKT_PAKE 0x17U
 #define ENOW_PKT_MAX ESP_NOW_MAX_DATA_LEN /* 250 B */
-#define ENOW_RETX_TIMEOUT_MS 60U
 #define ENOW_RX_QUEUE_LEN 32
 
 #define ENOW_HELLO_FLAG_PIN_REQ 0x01U
 #define ENOW_SYNC_FLAG_REPLY 0x01U
+#define ENOW_SYNC_FLAG_LR 0x02U /* sender can receive the Long Range rate */
+
+/* Move to a slower rate below these signal levels; back up once this much better */
+#define ENOW_RSSI_1M_DBM (-82)
+#define ENOW_RSSI_LR_DBM (-88)
+#define ENOW_RSSI_HYST_DB 6
+#define ENOW_NOISE_HINT_MS 60000
 
 #define ENOW_BEACON_MS 500U
 #define ENOW_SYNC_FAST_MS 200U
@@ -70,6 +76,7 @@ struct enow_pake_payload {
 struct enow_rx_msg {
 	uint8_t src_addr[ESP_NOW_ETH_ALEN];
 	uint16_t len;
+	int8_t rssi;
 	uint8_t data[ENOW_PKT_MAX];
 };
 
@@ -78,6 +85,7 @@ enum {
 	CMD_CLEAR,
 	CMD_PASSKEY,
 	CMD_CANCEL,
+	CMD_RATE,
 };
 
 static const uint8_t bcast_mac[ESP_NOW_ETH_ALEN] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
@@ -106,6 +114,34 @@ static uint8_t peer_mac[ESP_NOW_ETH_ALEN];
 static uint32_t local_sid;
 static uint32_t peer_sid;
 static uint32_t sync_tries;
+
+/* Send rates, fastest first. Resend timeouts cover a full window in the air */
+enum enow_rate {
+	RATE_2M,
+	RATE_1M,
+	RATE_LR,
+};
+
+static const struct {
+	const char *name;
+	uint16_t retx_ms;
+	uint8_t phymode;
+	uint8_t rate;
+} rates[] = {
+	[RATE_2M] = {"2m", 60U, WIFI_PHY_MODE_11B, WIFI_PHY_RATE_2M_S},
+	[RATE_1M] = {"1m", 100U, WIFI_PHY_MODE_11B, WIFI_PHY_RATE_1M_L},
+	[RATE_LR] = {"lr", 300U, WIFI_PHY_MODE_LR, WIFI_PHY_RATE_LORA_250K},
+};
+
+static enum app_enow_rate rate_mode; /* user setting */
+static enum enow_rate rate_cur;      /* applied to peer_mac */
+static enum enow_rate rate_auto;     /* choice of the automatic mode */
+static atomic_t rate_req;            /* next rate_auto, for CMD_RATE */
+static bool local_lr;
+static bool peer_lr;
+static bool sync_probe_lr;
+static bool peer_encrypted;
+static int16_t rssi_q4; /* smoothed peer signal, dBm * 16; 0 = unknown */
 
 static bool pairing_open;
 static enum wuart_pin_ui_mode pin_mode;
@@ -142,6 +178,7 @@ static struct k_work rx_work;
 static struct k_work cmd_work;
 
 static void link_start(void);
+static void post_cmd(int cmd);
 
 static void enow_schedule(struct k_work_delayable *dwork, k_timeout_t delay)
 {
@@ -184,7 +221,7 @@ static size_t enow_arq_max_raw_frame(void)
 
 static uint32_t enow_arq_retx_timeout_ms(void)
 {
-	return ENOW_RETX_TIMEOUT_MS;
+	return rates[rate_cur].retx_ms;
 }
 
 static void enow_arq_on_give_up(void)
@@ -221,23 +258,117 @@ static void add_or_update_peer(const uint8_t *mac, const uint8_t *lmk, bool encr
 			return;
 		}
 	}
+}
 
-	if (memcmp(mac, bcast_mac, ESP_NOW_ETH_ALEN) != 0) {
-		esp_now_rate_config_t rate_cfg = {
-			.phymode = WIFI_PHY_MODE_11B,
-			.rate = WIFI_PHY_RATE_2M_S,
-			.ersu = false,
-			.dcm = false,
-		};
-		esp_err_t rerr = esp_now_set_peer_rate_config(mac, &rate_cfg);
+static int peer_rssi(void)
+{
+	return rssi_q4 / 16;
+}
 
-		if (rerr != ESP_OK) {
-			LOG_WRN("esp_now_set_peer_rate_config(2M) failed: %d", rerr);
-		} else {
-			LOG_INF("ESP-NOW peer rate set to 2 Mbps (encrypt=%s)",
-				encrypt ? "CCMP" : "none");
+static void set_rate(enum enow_rate rate)
+{
+	esp_now_rate_config_t rate_cfg = {
+		.phymode = rates[rate].phymode,
+		.rate = rates[rate].rate,
+		.ersu = false,
+		.dcm = false,
+	};
+	esp_err_t err = esp_now_set_peer_rate_config(peer_mac, &rate_cfg);
+
+	if (err != ESP_OK) {
+		LOG_WRN("Setting ESP-NOW rate %s failed: %d", rates[rate].name, err);
+		return;
+	}
+	rate_cur = rate;
+}
+
+/* Rate for the open link, from the user setting or the automatic choice */
+static void apply_link_rate(void)
+{
+	enum enow_rate rate = rate_auto;
+
+	if (rate_mode == APP_ENOW_RATE_2M) {
+		rate = RATE_2M;
+	} else if (rate_mode == APP_ENOW_RATE_1M) {
+		rate = RATE_1M;
+	} else if (rate_mode == APP_ENOW_RATE_LR) {
+		rate = RATE_LR;
+	}
+	if (rate == RATE_LR && !(local_lr && peer_lr)) {
+		rate = RATE_1M;
+	}
+	set_rate(rate);
+	LOG_INF("ESP-NOW send rate: %s (%s, signal %d dBm)", rates[rate].name,
+		rate_mode == APP_ENOW_RATE_AUTO ? "auto" : "fixed", peer_rssi());
+}
+
+/*
+ * Before the link is open the peer's reach and abilities are unknown, so alternate
+ * between 1 Mbps and Long Range unless the user pinned a normal rate.
+ */
+static void apply_probe_rate(void)
+{
+	if (rate_mode == APP_ENOW_RATE_2M) {
+		set_rate(RATE_2M);
+	} else if (rate_mode == APP_ENOW_RATE_1M || !local_lr) {
+		set_rate(RATE_1M);
+	} else {
+		set_rate(sync_probe_lr ? RATE_LR : RATE_1M);
+		sync_probe_lr = !sync_probe_lr;
+	}
+}
+
+static void pick_auto_rate(void)
+{
+	int rssi = peer_rssi();
+
+	if (rssi == 0 || rssi > ENOW_RSSI_1M_DBM) {
+		rate_auto = RATE_2M;
+	} else if (rssi > ENOW_RSSI_LR_DBM || !(local_lr && peer_lr)) {
+		rate_auto = RATE_1M;
+	} else {
+		rate_auto = RATE_LR;
+	}
+}
+
+/*
+ * Adaptation hook. A slower rate only helps a weak signal; against interference it
+ * just makes every packet a bigger target, so then packets shrink instead.
+ */
+static bool enow_arq_rate_step(bool slower)
+{
+	static int64_t last_hint_ms = -ENOW_NOISE_HINT_MS;
+	int rssi = peer_rssi();
+	enum enow_rate cur = rate_auto;
+	enum enow_rate next = cur;
+
+	if (rate_mode != APP_ENOW_RATE_AUTO || rssi == 0) {
+		return false;
+	}
+	if (slower) {
+		if (cur == RATE_2M && rssi <= ENOW_RSSI_1M_DBM) {
+			next = RATE_1M;
+		} else if (cur == RATE_1M && rssi <= ENOW_RSSI_LR_DBM && local_lr && peer_lr) {
+			next = RATE_LR;
+		} else if (rssi > ENOW_RSSI_1M_DBM &&
+			   k_uptime_get() - last_hint_ms >= ENOW_NOISE_HINT_MS) {
+			last_hint_ms = k_uptime_get();
+			LOG_WRN("Losses despite a good signal (%d dBm): likely interference, "
+				"try another channel (wuart ch) on both boards", rssi);
+		}
+	} else {
+		if (cur == RATE_LR && rssi >= ENOW_RSSI_LR_DBM + ENOW_RSSI_HYST_DB) {
+			next = RATE_1M;
+		} else if (cur == RATE_1M && rssi >= ENOW_RSSI_1M_DBM + ENOW_RSSI_HYST_DB) {
+			next = RATE_2M;
 		}
 	}
+	if (next == cur) {
+		return false;
+	}
+	atomic_set(&rate_req, next);
+	post_cmd(CMD_RATE);
+	return true;
 }
 
 static uint32_t rand32(void)
@@ -299,7 +430,8 @@ static void send_sync(bool want_reply)
 	struct enow_sync_payload sp = {
 		.sid = local_sid,
 		.echo = peer_sid,
-		.flags = want_reply ? ENOW_SYNC_FLAG_REPLY : 0U,
+		.flags = (want_reply ? ENOW_SYNC_FLAG_REPLY : 0U) |
+			 (local_lr ? ENOW_SYNC_FLAG_LR : 0U),
 	};
 
 	send_ctrl(peer_mac, ENOW_PKT_SYNC, &sp, sizeof(sp));
@@ -323,6 +455,7 @@ static void sync_work_handler(struct k_work *work)
 	if (!peer_known || peer_ready) {
 		return;
 	}
+	apply_probe_rate();
 	send_sync(true);
 	if (sync_tries < ENOW_SYNC_FAST_TRIES) {
 		sync_tries++;
@@ -338,6 +471,7 @@ static void handle_sync(const uint8_t *src, const struct enow_sync_payload *sp)
 		return;
 	}
 
+	peer_lr = (sp->flags & ENOW_SYNC_FLAG_LR) != 0U;
 	if (sp->sid != peer_sid) {
 		if (peer_ready) {
 			LOG_INF("ESP-NOW peer restarted its session; resyncing");
@@ -354,6 +488,8 @@ static void handle_sync(const uint8_t *src, const struct enow_sync_payload *sp)
 	}
 	if (opened) {
 		k_work_cancel_delayable(&sync_work);
+		pick_auto_rate();
+		apply_link_rate();
 		peer_ready = true;
 		LOG_INF("ESP-NOW link ready");
 		wuart_arq_on_ready();
@@ -382,6 +518,8 @@ static void adopt_peer(const uint8_t *mac, const uint8_t *lmk)
 	memcpy(peer_mac, mac, ESP_NOW_ETH_ALEN);
 	add_or_update_peer(peer_mac, lmk, encrypted);
 	peer_known = true;
+	peer_encrypted = encrypted;
+	rssi_q4 = 0;
 	close_pairing();
 
 	int err = app_config_save_enow_bond(peer_mac, lmk, encrypted);
@@ -664,6 +802,13 @@ static void handle_rx_msg(const struct enow_rx_msg *msg)
 		return;
 	}
 
+	if (msg->rssi < 0 && peer_known &&
+	    memcmp(msg->src_addr, peer_mac, ESP_NOW_ETH_ALEN) == 0) {
+		int16_t sample = (int16_t)(msg->rssi * 16);
+
+		rssi_q4 = (rssi_q4 == 0) ? sample : (int16_t)(rssi_q4 + (sample - rssi_q4) / 8);
+	}
+
 	uint8_t type = msg->data[1];
 
 	if (type < ENOW_PKT_HELLO || type > ENOW_PKT_PAKE) {
@@ -724,6 +869,7 @@ static void espnow_recv_cb(const esp_now_recv_info_t *info, const uint8_t *data,
 
 	memcpy(msg.src_addr, info->src_addr, ESP_NOW_ETH_ALEN);
 	msg.len = (uint16_t)len;
+	msg.rssi = info->rx_ctrl ? (int8_t)info->rx_ctrl->rssi : 0;
 	memcpy(msg.data, data, (size_t)len);
 
 	if (k_msgq_put(&enow_rx_msgq, &msg, K_NO_WAIT) != 0) {
@@ -805,6 +951,12 @@ static void cmd_work_handler(struct k_work *work)
 			pin_mode = WUART_PIN_NONE;
 		}
 	}
+	if (atomic_test_and_clear_bit(&cmd_flags, CMD_RATE)) {
+		rate_auto = (enum enow_rate)atomic_get(&rate_req);
+		if (peer_ready) {
+			apply_link_rate();
+		}
+	}
 	if (atomic_test_and_clear_bit(&cmd_flags, CMD_PASSKEY)) {
 		pake_central_start((uint32_t)atomic_get(&cmd_passkey));
 	}
@@ -832,6 +984,9 @@ int espnow_uart_init(enum app_ble_role role, const char *device_name, ble_uart_r
 		.retx_timeout_ms = enow_arq_retx_timeout_ms,
 		.on_give_up = enow_arq_on_give_up,
 		.on_rx_data = enow_arq_on_rx_data,
+		.rate_step = enow_arq_rate_step,
+		.max_fec_tier = 2U, /* N=6: ESP-NOW already retries in hardware */
+		.max_pkt_tier = 2U, /* 128 B: smaller costs more airtime than it saves */
 		.tag = "ESP-NOW",
 		.wq = &enow_wq,
 	};
@@ -868,6 +1023,15 @@ int espnow_uart_init(enum app_ble_role role, const char *device_name, ble_uart_r
 				 ? cfg.wifi_channel
 				 : 1U;
 
+	rate_mode = cfg.enow_rate;
+
+	err = esp_wifi_set_protocol(WIFI_IF_STA, WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G |
+						 WIFI_PROTOCOL_11N | WIFI_PROTOCOL_LR);
+	local_lr = (err == ESP_OK);
+	if (!local_lr) {
+		LOG_WRN("Long Range rate unavailable: %d", err);
+	}
+
 	esp_wifi_set_ps(WIFI_PS_NONE);
 	esp_wifi_set_channel(active_channel, WIFI_SECOND_CHAN_NONE);
 
@@ -890,6 +1054,7 @@ int espnow_uart_init(enum app_ble_role role, const char *device_name, ble_uart_r
 		memcpy(peer_mac, saved_mac, ESP_NOW_ETH_ALEN);
 		add_or_update_peer(peer_mac, saved_enc ? saved_lmk : NULL, saved_enc);
 		peer_known = true;
+		peer_encrypted = saved_enc;
 		LOG_INF("ESP-NOW restored bonded peer %02X:%02X:%02X:%02X:%02X:%02X (enc=%s)",
 			peer_mac[0], peer_mac[1], peer_mac[2],
 			peer_mac[3], peer_mac[4], peer_mac[5],
@@ -949,6 +1114,9 @@ void espnow_uart_get_status(struct ble_uart_status *out)
 	out->has_bond = peer_known;
 	out->rxq_drops = (uint32_t)atomic_get(&rxq_drops);
 	out->mtu = ENOW_PKT_MAX;
+	out->encrypted = peer_known && peer_encrypted;
+	out->rssi = (int8_t)peer_rssi();
+	out->rate = rates[rate_cur].name;
 	wuart_arq_fill_status(&out->pkt_tier, &out->pkt_size,
 			      &out->fec_tier, &out->fec_n, &out->retry_pct);
 
@@ -1010,6 +1178,13 @@ int espnow_uart_set_channel(uint8_t channel)
 	active_channel = channel;
 	LOG_INF("ESP-NOW channel set to %u", active_channel);
 	return 0;
+}
+
+void espnow_uart_set_rate(enum app_enow_rate mode)
+{
+	rate_mode = mode;
+	atomic_set(&rate_req, rate_auto);
+	post_cmd(CMD_RATE);
 }
 
 uint8_t espnow_uart_get_channel(void)

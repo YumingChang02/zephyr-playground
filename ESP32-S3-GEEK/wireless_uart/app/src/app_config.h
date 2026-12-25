@@ -14,6 +14,13 @@ enum app_transport_mode {
 	APP_TRANSPORT_ESPNOW = 1,
 };
 
+enum app_enow_rate {
+	APP_ENOW_RATE_AUTO = 0,
+	APP_ENOW_RATE_2M = 1,
+	APP_ENOW_RATE_1M = 2,
+	APP_ENOW_RATE_LR = 3,
+};
+
 struct app_config_data {
 	enum app_ble_role role;
 	enum app_transport_mode transport;
@@ -26,6 +33,8 @@ struct app_config_data {
 	uint16_t ema_sec;
 	uint8_t wifi_channel;
 	bool pin_required;
+	enum app_enow_rate enow_rate;
+	bool ota_open; /* accept updates over an unencrypted link */
 };
 
 /**

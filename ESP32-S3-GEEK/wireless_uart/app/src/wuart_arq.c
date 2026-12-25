@@ -20,6 +20,9 @@ LOG_MODULE_REGISTER(wuart_arq, LOG_LEVEL_INF);
 #define WUART_DUP_ACK_THRESH 3U
 #define WUART_ADAPT_DOWN_COOLDOWN_MS 10000
 #define WUART_ADAPT_UP_COOLDOWN_MS 30000
+/* Marks an OOB packet in stored lengths. FEC XORs it too, so recovery restores it */
+#define WUART_LEN_OOB 0x8000U
+#define WUART_LEN_MASK 0x7FFFU
 
 struct wuart_tx_slot {
 	bool active;
@@ -55,6 +58,9 @@ static const uint8_t fec_tiers[] = {
 static struct wuart_arq_ops arq_ops;
 static K_MUTEX_DEFINE(arq_lock);
 static K_MUTEX_DEFINE(requeue_lock);
+/* One sender at a time: a sequence number is only claimed after its packet is sent */
+static K_MUTEX_DEFINE(send_lock);
+static wuart_arq_oob_cb_t oob_cb;
 
 static struct wuart_tx_slot tx_win[WUART_TX_WIN_MAX];
 static struct wuart_fec_rx_slot fec_rx_ring[WUART_FEC_RX_SLOTS];
@@ -368,7 +374,7 @@ static void retx_work_handler(struct k_work *work)
 	}
 }
 
-static int arq_send_one(const uint8_t *data, size_t len)
+static int arq_send_one_locked(const uint8_t *data, size_t len, bool oob)
 {
 	uint8_t pkt[WUART_ARQ_PKT_MAX];
 	size_t pkt_len;
@@ -389,7 +395,7 @@ static int arq_send_one(const uint8_t *data, size_t len)
 	}
 	seq = tx_seq;
 	uint32_t gen = arq_gen;
-	uint8_t pkt_type = WUART_PKT_DATA;
+	uint8_t pkt_type = oob ? WUART_PKT_OOB : WUART_PKT_DATA;
 	uint16_t piggy_ack = 0;
 	bool piggybacked = false;
 
@@ -459,7 +465,7 @@ static int arq_send_one(const uint8_t *data, size_t len)
 			for (size_t i = 0; i < len; i++) {
 				fec_tx_buf[i] ^= data[i];
 			}
-			fec_tx_xor_len ^= (uint16_t)len;
+			fec_tx_xor_len ^= (uint16_t)len | (oob ? WUART_LEN_OOB : 0U);
 			if (len > fec_tx_max_len) {
 				fec_tx_max_len = (uint16_t)len;
 			}
@@ -489,6 +495,21 @@ static int arq_send_one(const uint8_t *data, size_t len)
 	return 0;
 }
 
+static int arq_send_one(const uint8_t *data, size_t len, bool oob)
+{
+	/*
+	 * Never wait here: the holder may be blocked on a BLE buffer that only the
+	 * system workqueue, one of the callers, can release.
+	 */
+	if (k_mutex_lock(&send_lock, K_NO_WAIT) != 0) {
+		return -EAGAIN;
+	}
+	int err = arq_send_one_locked(data, len, oob);
+
+	k_mutex_unlock(&send_lock);
+	return err;
+}
+
 static void requeue_work_handler(struct k_work *work)
 {
 	ARG_UNUSED(work);
@@ -511,7 +532,7 @@ static void requeue_work_handler(struct k_work *work)
 			break;
 		}
 
-		int err = arq_send_one(tmp, n);
+		int err = arq_send_one(tmp, n, false);
 
 		if (err == 0) {
 			k_mutex_lock(&requeue_lock, K_FOREVER);
@@ -554,7 +575,8 @@ void wuart_arq_reset(void)
 	for (uint8_t idx = 0; idx < WUART_TX_WIN_MAX; idx++) {
 		struct wuart_tx_slot *s = &tx_win[(tx_head + idx) % WUART_TX_WIN_MAX];
 
-		if (s->active && s->len > WUART_HDR_SIZE) {
+		if (s->active && s->len > WUART_HDR_SIZE &&
+		    (s->buf[1] & ~WUART_FLAG_ACK) != WUART_PKT_OOB) {
 			uint32_t len = s->len - WUART_HDR_SIZE;
 
 			lost += len - ring_buf_put(&unacked_requeue_rb, s->buf + WUART_HDR_SIZE,
@@ -698,10 +720,14 @@ void wuart_arq_on_rx_frame(const uint8_t *raw, size_t raw_len)
 				}
 			}
 
+			uint16_t rec_oob = rec_len & WUART_LEN_OOB;
+
+			rec_len &= WUART_LEN_MASK;
 			if (missing_cnt == 1U && missing_seq == rx_expected_seq &&
 			    rec_len <= sizeof(fec_rx_ring[0].data) &&
 			    fec_len >= rec_len &&
-			    (rec_len == 0U || uart_bridge_tx_space() >= rec_len)) {
+			    (rec_oob != 0U || rec_len == 0U ||
+			     uart_bridge_tx_space() >= rec_len)) {
 				struct wuart_fec_rx_slot *dst =
 					&fec_rx_ring[missing_seq % WUART_FEC_RX_SLOTS];
 
@@ -715,7 +741,7 @@ void wuart_arq_on_rx_frame(const uint8_t *raw, size_t raw_len)
 					}
 					struct wuart_fec_rx_slot *src =
 						&fec_rx_ring[s_seq % WUART_FEC_RX_SLOTS];
-					uint16_t n = (src->len < rec_len) ? src->len : rec_len;
+					uint16_t n = MIN(src->len & WUART_LEN_MASK, rec_len);
 
 					for (uint16_t j = 0; j < n; j++) {
 						dst->data[j] ^= src->data[j];
@@ -724,24 +750,30 @@ void wuart_arq_on_rx_frame(const uint8_t *raw, size_t raw_len)
 				dst->valid = true;
 				dst->delivered = false;
 				dst->seq = missing_seq;
-				dst->len = rec_len;
+				dst->len = rec_len | rec_oob;
 				LOG_DBG("FEC recovered seq=%u (%u B)", missing_seq, rec_len);
 			}
 			k_mutex_unlock(&arq_lock);
 		}
-	} else if (base_type == WUART_PKT_DATA) {
+	} else if (base_type == WUART_PKT_DATA || base_type == WUART_PKT_OOB) {
+		uint16_t oob_flag = (base_type == WUART_PKT_OOB) ? WUART_LEN_OOB : 0U;
+
+		if (payload_len > sizeof(fec_rx_ring[0].data)) {
+			return;
+		}
 		k_mutex_lock(&arq_lock, K_FOREVER);
 		int16_t diff = (int16_t)(seq - rx_expected_seq);
 
 		if (diff == 0) {
-			if (payload_len == 0U || uart_bridge_tx_space() >= payload_len) {
+			if (oob_flag != 0U || payload_len == 0U ||
+			    uart_bridge_tx_space() >= payload_len) {
 				struct wuart_fec_rx_slot *slot =
 					&fec_rx_ring[seq % WUART_FEC_RX_SLOTS];
 
 				slot->valid = true;
 				slot->delivered = false;
 				slot->seq = seq;
-				slot->len = (uint16_t)payload_len;
+				slot->len = (uint16_t)payload_len | oob_flag;
 				if (payload_len > 0U) {
 					memcpy(slot->data, payload, payload_len);
 				}
@@ -754,7 +786,7 @@ void wuart_arq_on_rx_frame(const uint8_t *raw, size_t raw_len)
 				slot->valid = true;
 				slot->delivered = false;
 				slot->seq = seq;
-				slot->len = (uint16_t)payload_len;
+				slot->len = (uint16_t)payload_len | oob_flag;
 				if (payload_len > 0U) {
 					memcpy(slot->data, payload, payload_len);
 				}
@@ -773,6 +805,7 @@ void wuart_arq_on_rx_frame(const uint8_t *raw, size_t raw_len)
 
 	while (true) {
 		uint16_t deliv_len = 0;
+		bool deliv_oob = false;
 		bool has_deliv = false;
 
 		k_mutex_lock(&arq_lock, K_FOREVER);
@@ -780,11 +813,12 @@ void wuart_arq_on_rx_frame(const uint8_t *raw, size_t raw_len)
 			&fec_rx_ring[rx_expected_seq % WUART_FEC_RX_SLOTS];
 
 		if (slot->valid && !slot->delivered && slot->seq == rx_expected_seq) {
-			if (slot->len > 0U && uart_bridge_tx_space() < slot->len) {
+			deliv_oob = (slot->len & WUART_LEN_OOB) != 0U;
+			deliv_len = slot->len & WUART_LEN_MASK;
+			if (!deliv_oob && deliv_len > 0U && uart_bridge_tx_space() < deliv_len) {
 				k_mutex_unlock(&arq_lock);
 				break;
 			}
-			deliv_len = slot->len;
 			if (deliv_len > 0U) {
 				memcpy(deliv_buf, slot->data, deliv_len);
 			}
@@ -797,7 +831,8 @@ void wuart_arq_on_rx_frame(const uint8_t *raw, size_t raw_len)
 			has_deliv = true;
 			delivered_any = true;
 		} else {
-			if (!delivered_any && rx_has_ack && base_type == WUART_PKT_DATA) {
+			if (!delivered_any && rx_has_ack &&
+			    base_type != WUART_PKT_FEC) {
 				ack_seq = (uint16_t)(rx_expected_seq - 1U);
 				ack_pending = false;
 				ack_unacked_cnt = 0;
@@ -808,7 +843,11 @@ void wuart_arq_on_rx_frame(const uint8_t *raw, size_t raw_len)
 		}
 		k_mutex_unlock(&arq_lock);
 
-		if (has_deliv && arq_ops.on_rx_data && deliv_len > 0U) {
+		if (has_deliv && deliv_oob) {
+			if (oob_cb && deliv_len > 0U) {
+				oob_cb(deliv_buf, deliv_len);
+			}
+		} else if (has_deliv && arq_ops.on_rx_data && deliv_len > 0U) {
 			arq_ops.on_rx_data(deliv_buf, deliv_len);
 		}
 	}
@@ -861,7 +900,17 @@ int wuart_arq_send(const uint8_t *data, size_t len)
 		return -EAGAIN;
 	}
 
-	return arq_send_one(data, len);
+	return arq_send_one(data, len, false);
+}
+
+void wuart_arq_set_oob_cb(wuart_arq_oob_cb_t cb)
+{
+	oob_cb = cb;
+}
+
+int wuart_arq_send_oob(const uint8_t *data, size_t len)
+{
+	return arq_send_one(data, len, true);
 }
 
 size_t wuart_arq_max_payload(void)
@@ -966,15 +1015,19 @@ void wuart_arq_adapt_step(uint8_t fast_loss_pct, uint8_t slow_loss_pct)
 	uint8_t next_pkt = cur_pkt;
 	uint8_t next_fec = cur_fec;
 	uint8_t trigger_loss = fast_loss_pct;
+	bool rate_changed = false;
 
 	if (fast_loss_pct >= hi) {
 		if (retx <= last_adapt_retx ||
 		    now - last_adapt_ms < WUART_ADAPT_DOWN_COOLDOWN_MS) {
 			return;
 		}
-		if (cur_fec < ARRAY_SIZE(fec_tiers) - 1U) {
+		if (cur_fec < arq_ops.max_fec_tier) {
 			next_fec = cur_fec + 1U;
-		} else if (cur_pkt < ARRAY_SIZE(pkt_size_tiers) - 1U) {
+		} else if (arq_ops.rate_step && arq_ops.rate_step(true)) {
+			rate_changed = true;
+			next_fec = 1U;
+		} else if (cur_pkt < arq_ops.max_pkt_tier) {
 			next_pkt = cur_pkt + 1U;
 			next_fec = 1U;
 		}
@@ -988,7 +1041,15 @@ void wuart_arq_adapt_step(uint8_t fast_loss_pct, uint8_t slow_loss_pct)
 		} else if (cur_pkt > 0U) {
 			next_pkt = cur_pkt - 1U;
 			next_fec = 2U;
+		} else if (arq_ops.rate_step && arq_ops.rate_step(false)) {
+			rate_changed = true;
+			next_fec = 2U;
 		}
+	}
+
+	if (rate_changed) {
+		last_adapt_ms = now;
+		last_adapt_retx = retx;
 	}
 
 	if (next_fec != cur_fec) {

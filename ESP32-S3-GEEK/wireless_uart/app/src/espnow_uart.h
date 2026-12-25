@@ -74,6 +74,11 @@ int espnow_uart_set_channel(uint8_t channel);
 uint8_t espnow_uart_get_channel(void);
 
 /**
+ * @brief Pin the send rate, or let signal strength and losses choose it (auto).
+ */
+void espnow_uart_set_rate(enum app_enow_rate mode);
+
+/**
  * @brief Submit 6-digit PIN during encrypted ESP-NOW pairing.
  */
 int espnow_uart_submit_passkey(uint32_t passkey);

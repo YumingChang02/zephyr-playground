@@ -228,6 +228,11 @@ void lcd_ui_update(const struct lcd_ui_state *state)
 		snprintf(pin_mode_buf, sizeof(pin_mode_buf), "PAIR PIN: %06u", state->display_pin);
 		mode_str = pin_mode_buf;
 		mode_col = amber;
+	} else if (state->ota_active) {
+		snprintf(pin_mode_buf, sizeof(pin_mode_buf), "FIRMWARE UPDATE: %u%%",
+			 state->ota_pct);
+		mode_str = pin_mode_buf;
+		mode_col = cyan;
 	} else if (state->transport == APP_TRANSPORT_ESPNOW) {
 		if (state->pairing_open) {
 			mode_str = "MODE: ESP-NOW PAIRING";

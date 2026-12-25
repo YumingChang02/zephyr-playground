@@ -13,14 +13,41 @@ Bidirectional wireless UART bridge for the **Waveshare ESP32-S3-GEEK** (`esp32s3
 ## Build & Flash
 ```bash
 cd ~/zephyr-playground/ESP32-S3-GEEK/wireless_uart
-uv run west build -p always -b esp32s3_geek/esp32s3/procpu -d build app
+uv run west build -p always --sysbuild -b esp32s3_geek/esp32s3/procpu -d build app
 uv run west flash -d build
 uv run west espressif monitor -d build
 ```
 
+`--sysbuild` adds the MCUboot bootloader that updates over the radio need. Settings and pairing survive the change. Without it the firmware works the same but has no `wuart ota`.
+
 ## Quick Start
 1. Open the USB-ACM shell (`uv run west espressif monitor -d build`) and configure `wuart role <central|peripheral>`, `wuart baud <rate>`, and `wuart mode <ble|espnow>`.
 2. Press `GPIO 0` (`BOOT`) or run `wuart pair` on both peers to pair/discover. They will bond/save and auto-connect on future boots.
+
+## Update the Other Board over the Radio
+`wuart ota push` copies the firmware **running on this board** to its peer, over BLE or ESP-NOW.
+
+1. Once only: flash both boards over USB with a `--sysbuild` build. On ESP-NOW without a PIN, also run `wuart ota allow on` on the board that will be updated, or pair with `wuart sec on`.
+2. From then on, flash the board at the PC over USB and wait until the link is ready.
+3. Run `wuart ota push`. Follow it in the log, on the LCD or with `wuart ota status`.
+4. The peer reboots, and the bootloader installs the image. Then `wuart ota status` should show `(same firmware)` and no `(trial)`.
+
+- **If the new firmware is bad**: it is on trial until the radio link has been up for 5 s. If it crashes, hangs, or finds no link within 5 minutes (`CONFIG_APP_OTA_TRIAL_SEC`), the peer goes back to the previous version. Keep the PC board on meanwhile.
+- **Interrupted transfers** resume when the link returns, or on the next push. The installed firmware is untouched until the whole image is verified.
+- **Pause traffic on the updated board's UART.** Writing flash stalls it for tens of ms at a time, so incoming bytes can be lost, and the bridge is down during the reboot. The ROM also prints its boot message on UART0.
+- **Do not change the radio protocol in one step.** The peer must understand the new firmware on the PC board to receive it.
+- **Security**: images are signed with MCUboot's public example key, which protects against damage, not attackers. The encrypted link is what controls access. For your own key, set `SB_CONFIG_BOOT_SIGNATURE_KEY_FILE` in `app/sysbuild.conf` and flash both boards over USB again.
+
+## ESP-NOW Send Rate
+`wuart rate <auto|2m|1m|lr>` (default `auto`). `lr` is Espressif's Long Range mode at 250 kbps, enough for about 115200 baud in one direction. `wuart status` shows the rate in use and the signal (`rssi`).
+
+In `auto`, each board picks its own rate when the link opens: 2 Mbps above -82 dBm, 1 Mbps down to -88 dBm, Long Range below that. It speeds up again when the signal is 6 dB better. When losses rise, it reacts in this order:
+1. FEC `N=10`, then `N=6`.
+2. If the signal is weak, the next slower rate.
+3. If the signal is good, the loss is probably interference: the rate stays and the log suggests another channel.
+4. Smaller packets, down to 128 B.
+
+Pairing itself always runs at 1 Mbps, so pair the boards close together. Long Range is only used if both boards support it.
 
 ## Protocol, ACK Piggybacking & Dynamic XOR FEC
 - **8-byte ARQ Header + ACK Piggybacking**: Every BLE frame uses an 8-byte header (`magic`, `type | WUART_FLAG_ACK`, `seq`, `ack_seq`, `crc16`). Pending cumulative ACKs are piggybacked onto outgoing `DATA`, `FEC`, or resent packets, with a `2 ms` delayed standalone `ACK` fallback (or immediate `ACK` every `tx_win / 2` packets) for one-way traffic.
@@ -30,6 +57,7 @@ uv run west espressif monitor -d build
 - **Compatibility**: Both boards must run the same firmware generation. PIN bonds made by older firmware are ignored and must be paired again.
 - **Dynamic XOR FEC & Packet-Size Adaptation**:
   - Uses dual-timescale EMAs (`8 s` fast EMA for tightening at `>= retry_hi`, `60 s` slow EMA for recovery at `<= retry_lo`) with asymmetric cooldowns (`10 s` tighten / `30 s` recover).
+  - ESP-NOW uses the shorter ladder described above; the full ladder below is for BLE.
   - **Tighten ladder**: Enables/tightens XOR parity `FEC` first (`OFF → N=10 → N=6 → N=4`), then steps down packet size (`232 B → 180 B → 128 B → 64 B`). Partial groups (`>= 2` packets) flush parity after `20 ms` (`fec_flush_work`).
   - **Recovery ladder**: Relaxes `FEC` (`N=4 → N=6 → N=10 → OFF`) at the current packet size, then steps packet size up starting at `FEC N=6` to cushion the transition.
   - **LCD & Logs**: The ST7789 LCD shows `F:OFF`/`F:10`/`F:6`/`F:4` + 4 tier boxes next to `TX`, and `<size>B` + 4 tier boxes next to `RX`.
@@ -79,7 +107,11 @@ flowchart TD
     ```bash
     uv run python utils/wireless_uart/test_uart_continuous.py /dev/ttyUSB0 /dev/ttyACM0 --baud 921600 --csv continuous.csv
     ```
-  - Correctness, latency, and sustained sweep:
+  - Correctness, latency, and sustained sweep, with the far board's TXD jumpered to RXD:
     ```bash
     uv run python utils/wireless_uart/test_uart_loopback.py --port /dev/ttyUSB0 --baud 921600 --csv loopback.csv
+    ```
+  - The same with an adapter on each board (no jumper). Tests both directions, and both at once:
+    ```bash
+    uv run python utils/wireless_uart/test_uart_loopback.py --port /dev/ttyUSB0 --port2 /dev/ttyUSB1 --baud 921600
     ```

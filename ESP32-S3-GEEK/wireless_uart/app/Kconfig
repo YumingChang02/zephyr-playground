@@ -29,6 +29,28 @@ config APP_UART_PSRAM_RB_SIZE
 	  The default (1792 KiB) plus CONFIG_ESP_SPIRAM_HEAP_SIZE (256 KiB, used
 	  by the Wi-Fi driver) fills the 2 MiB PSRAM; exceeding it fails at link.
 
+config APP_OTA
+	bool "Firmware update over the radio link"
+	default y
+	depends on BOOTLOADER_MCUBOOT
+	select IMG_MANAGER
+	select STREAM_FLASH
+	select STREAM_FLASH_ERASE
+	select IMG_ERASE_PROGRESSIVELY
+	select WATCHDOG
+	select RESET_ON_FATAL_ERROR
+	help
+	  Lets `wuart ota push` copy this board's firmware to its peer. Needs the
+	  MCUboot bootloader, so build with --sysbuild.
+
+config APP_OTA_TRIAL_SEC
+	int "Time for new firmware to bring up the radio link (seconds)"
+	default 300
+	depends on APP_OTA
+	help
+	  Firmware installed over the radio goes back to the previous version if
+	  the peer has not been reached within this time.
+
 config APP_BLE_PAIRING_TIMEOUT_SEC
 	int "BLE pairing window duration (seconds)"
 	default 60

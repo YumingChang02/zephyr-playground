@@ -17,3 +17,7 @@ target_sources(app PRIVATE
 	src/switch_input.c
 	src/shell_cmd.c
 )
+target_sources_ifdef(CONFIG_APP_OTA app PRIVATE
+	src/wuart_ota.c
+	src/ota_flash.c
+)
