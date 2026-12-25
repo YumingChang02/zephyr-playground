@@ -11,6 +11,8 @@ struct uart_bridge_stats {
 	uint32_t tx_bytes;
 	uint32_t rx_drops;
 	uint32_t tx_drops;
+	uint32_t rx_overruns; /* times the hardware RX FIFO overflowed, losing bytes */
+	uint32_t rx_line_errs; /* framing/break/parity errors: noise, wiring or wrong baud */
 	uint8_t rx_buf_pct;
 	uint8_t tx_buf_pct;
 };

@@ -151,6 +151,21 @@ static void uart_isr(const struct device *dev, void *user_data)
 
 	uart_irq_update(dev);
 	while (uart_irq_is_pending(dev)) {
+		/* Also clears the flags, which otherwise keep the IRQ pending */
+		int line_err = uart_err_check(dev);
+
+		if (line_err > 0) {
+			k_spinlock_key_t key = k_spin_lock(&stats_lock);
+
+			if (line_err & UART_ERROR_OVERRUN) {
+				stats.rx_overruns++;
+			}
+			if (line_err & (UART_ERROR_FRAMING | UART_ERROR_PARITY | UART_BREAK)) {
+				stats.rx_line_errs++;
+			}
+			k_spin_unlock(&stats_lock, key);
+		}
+
 		if (uart_irq_rx_ready(dev)) {
 			uint8_t buf[64];
 			int recv_len = uart_fifo_read(dev, buf, sizeof(buf));
@@ -254,6 +269,7 @@ int uart_bridge_init(uint32_t baudrate, uart_bridge_rx_cb_t rx_cb)
 	init_psram_queues();
 
 	uart_irq_callback_user_data_set(uart_dev, uart_isr, NULL);
+	uart_irq_err_enable(uart_dev);
 	uart_irq_rx_enable(uart_dev);
 
 	LOG_INF("UART0 bridge initialized at %u baud", baudrate);

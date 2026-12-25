@@ -74,6 +74,8 @@ static int cmd_wuart_status(const struct shell *sh, size_t argc, char **argv)
 	shell_print(sh, "radio_rxq_drops=%u", ble.rxq_drops);
 	shell_print(sh, "rx_bytes=%u tx_bytes=%u rx_drops=%u tx_drops=%u",
 		    ustats.rx_bytes, ustats.tx_bytes, ustats.rx_drops, ustats.tx_drops);
+	shell_print(sh, "rx_overruns=%u rx_line_errs=%u", ustats.rx_overruns,
+		    ustats.rx_line_errs);
 	return 0;
 }
 
