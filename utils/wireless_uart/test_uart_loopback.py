@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
-"""End-to-end correctness & performance test for wireless_uart loopback.
+"""End-to-end correctness & performance test for wireless_uart.
 
-Setup:
-  - Peripheral side: jumper TXD <-> RXD (hardware loopback).
-  - Central side: connect a USB-to-UART adapter to Central's UART0 (TXD/RXD).
-  - Run with:
+Bridged mode (one adapter):
+  - Far side: jumper TXD <-> RXD (hardware loopback).
+  - Near side: connect a USB-to-UART adapter to its UART0 (TXD/RXD).
       uv run python utils/wireless_uart/test_uart_loopback.py --port /dev/ttyUSB0 --baud 115200
+
+Two-port mode (one adapter per side, no jumper):
+  - Every test runs A -> B and B -> A; throughput also runs both ways at once.
+      uv run python utils/wireless_uart/test_uart_loopback.py \\
+          --port /dev/ttyUSB0 --port2 /dev/ttyUSB1 --baud 115200
 """
 
 from __future__ import annotations
@@ -18,9 +22,33 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any, List, Optional, Tuple
+from typing import Any, Callable, List, Optional, Tuple
 
 import serial
+
+
+class Link:
+    """One test direction: data written to `tx` is expected on `rx`.
+
+    In bridged mode both are the same port and the far side echoes the data.
+    """
+
+    def __init__(self, tx: serial.Serial, rx: serial.Serial, label: str = "") -> None:
+        self.tx = tx
+        self.rx = rx
+        self.label = label
+
+    @property
+    def two_port(self) -> bool:
+        return self.tx is not self.rx
+
+    @property
+    def prefix(self) -> str:
+        return f"{self.label} " if self.label else ""
+
+    def reset(self) -> None:
+        self.rx.reset_input_buffer()
+        self.tx.reset_output_buffer()
 
 
 def read_exact(ser: serial.Serial, expected_len: int, timeout_s: float) -> bytes:
@@ -39,22 +67,22 @@ def read_exact(ser: serial.Serial, expected_len: int, timeout_s: float) -> bytes
 
 
 def run_correctness_case(
-    ser: serial.Serial, name: str, payload: bytes, timeout_s: float
+    link: Link, name: str, payload: bytes, timeout_s: float
 ) -> Tuple[bool, float]:
-    """Send payload, read back loopback, and verify exact match."""
-    ser.reset_input_buffer()
+    """Send payload and verify that exactly the same bytes arrive."""
+    link.rx.reset_input_buffer()
     t0 = time.perf_counter()
-    ser.write(payload)
-    ser.flush()
-    rx = read_exact(ser, len(payload), timeout_s)
+    link.tx.write(payload)
+    link.tx.flush()
+    rx = read_exact(link.rx, len(payload), timeout_s)
     elapsed = time.perf_counter() - t0
 
     if rx == payload:
-        print(f"  [PASS] {name}: {len(payload)} B echoed in {elapsed * 1000:.1f} ms")
+        print(f"  [PASS] {link.prefix}{name}: {len(payload)} B received in {elapsed * 1000:.1f} ms")
         return True, elapsed
 
     print(
-        f"  [FAIL] {name}: sent {len(payload)} B, got {len(rx)} B "
+        f"  [FAIL] {link.prefix}{name}: sent {len(payload)} B, got {len(rx)} B "
         f"(first mismatch at byte {_first_diff(payload, rx)})"
     )
     return False, elapsed
@@ -67,29 +95,30 @@ def _first_diff(a: bytes, b: bytes) -> int:
     return min(len(a), len(b))
 
 
-def run_latency_test(ser: serial.Serial, pings: int, timeout_s: float) -> bool:
-    """Measure round-trip latency with ASCII and UTF-8 24-byte pings."""
+def run_latency_test(link: Link, pings: int, timeout_s: float) -> bool:
+    """Measure latency (round trip, or one way between two ports) with 24-byte pings."""
+    kind = "One-way latency" if link.two_port else "RTT"
     rtts_ms = []
     for i in range(pings):
         if i % 2 == 0:
             payload = f"PING:{i:04d}:0123456789\n".encode("ascii")
         else:
             payload = f"測:{i:04d}:🚀αβγ\n".encode("utf-8")
-        ser.reset_input_buffer()
+        link.rx.reset_input_buffer()
         t0 = time.perf_counter()
-        ser.write(payload)
-        ser.flush()
-        rx = read_exact(ser, len(payload), timeout_s)
+        link.tx.write(payload)
+        link.tx.flush()
+        rx = read_exact(link.rx, len(payload), timeout_s)
         dt_ms = (time.perf_counter() - t0) * 1000.0
         if rx != payload:
-            print(f"  [FAIL] Latency ping {i}: expected {len(payload)} B, got {len(rx)} B")
+            print(f"  [FAIL] {link.prefix}Latency ping {i}: expected {len(payload)} B, got {len(rx)} B")
             return False
         rtts_ms.append(dt_ms)
 
     rtts_sorted = sorted(rtts_ms)
     p95_idx = min(len(rtts_sorted) - 1, int(0.95 * len(rtts_sorted)))
     print(
-        f"  [PASS] RTT ({pings} pings, ASCII+UTF-8): "
+        f"  [PASS] {link.prefix}{kind} ({pings} pings, ASCII+UTF-8): "
         f"min={min(rtts_ms):.1f} ms, avg={statistics.mean(rtts_ms):.1f} ms, "
         f"p95={rtts_sorted[p95_idx]:.1f} ms, max={max(rtts_ms):.1f} ms"
     )
@@ -97,7 +126,7 @@ def run_latency_test(ser: serial.Serial, pings: int, timeout_s: float) -> bool:
 
 
 def run_sustained_duration_test(
-    ser: serial.Serial,
+    link: Link,
     duration_s: float,
     baud: int,
     timeout_s: float,
@@ -107,8 +136,7 @@ def run_sustained_duration_test(
     if duration_s <= 0:
         return True, 0.0, 0
 
-    ser.reset_input_buffer()
-    ser.reset_output_buffer()
+    link.reset()
 
     tx_buf = bytearray()
     rx_buf = bytearray()
@@ -117,8 +145,8 @@ def run_sustained_duration_test(
 
     def rx_worker() -> None:
         while not stop_event.is_set():
-            waiting = ser.in_waiting
-            data = ser.read(waiting if waiting > 0 else 1)
+            waiting = link.rx.in_waiting
+            data = link.rx.read(waiting if waiting > 0 else 1)
             if data:
                 with rx_lock:
                     rx_buf.extend(data)
@@ -149,7 +177,7 @@ def run_sustained_duration_test(
 
             chunk = os.urandom(chunk_size)
             tx_buf.extend(chunk)
-            ser.write(chunk)
+            link.tx.write(chunk)
 
             now = time.perf_counter()
             if now - last_report >= 10.0:
@@ -159,14 +187,14 @@ def run_sustained_duration_test(
                 dt = now - last_report
                 inst_kbps = (delta_b * 8.0) / dt / 1000.0
                 print(
-                    f"    [{now - t_start:5.1f}s] TX={len(tx_buf)} B, "
+                    f"    {link.prefix}[{now - t_start:5.1f}s] TX={len(tx_buf)} B, "
                     f"RX={cur_rx} B, inflight={len(tx_buf) - cur_rx} B, "
                     f"interval={inst_kbps:.2f} kbps"
                 )
                 last_report = now
                 last_rx_count = cur_rx
 
-        ser.flush()
+        link.tx.flush()
         tx_elapsed = time.perf_counter() - t_start
 
         drain_deadline = time.monotonic() + timeout_s
@@ -186,14 +214,14 @@ def run_sustained_duration_test(
 
     if rx != tx:
         print(
-            f"  [FAIL] Window={max_inflight or 'unbounded'}: sent {len(tx)} B, got {len(rx)} B "
+            f"  [FAIL] {link.prefix}Window={max_inflight or 'unbounded'}: sent {len(tx)} B, got {len(rx)} B "
             f"(first mismatch at byte {_first_diff(tx, rx)})"
         )
         return False, avg_kbps, len(rx)
 
     wire_eff = ((avg_kbps * 1000.0) / baud) * 100.0
     print(
-        f"  [PASS] Window={max_inflight or 'unbounded'} ({total_elapsed:.2f} s, TX {tx_elapsed:.2f} s): "
+        f"  [PASS] {link.prefix}Window={max_inflight or 'unbounded'} ({total_elapsed:.2f} s, TX {tx_elapsed:.2f} s): "
         f"{len(tx)} B -> {len(tx) / total_elapsed:.0f} B/s "
         f"({avg_kbps:.2f} kbps, {wire_eff:.1f}% of {baud} baud)"
     )
@@ -201,7 +229,7 @@ def run_sustained_duration_test(
 
 
 def run_blast_test(
-    ser: serial.Serial,
+    link: Link,
     blast_bytes: int,
     baud: int,
     timeout_s: float,
@@ -218,14 +246,13 @@ def run_blast_test(
 
     def rx_worker() -> None:
         while not stop_event.is_set():
-            waiting = ser.in_waiting
-            data = ser.read(waiting if waiting > 0 else 1)
+            waiting = link.rx.in_waiting
+            data = link.rx.read(waiting if waiting > 0 else 1)
             if data:
                 with rx_lock:
                     rx_buf.extend(data)
 
-    ser.reset_input_buffer()
-    ser.reset_output_buffer()
+    link.reset()
 
     reader = threading.Thread(target=rx_worker, daemon=True)
     reader.start()
@@ -244,11 +271,11 @@ def run_blast_test(
                         break
                     time.sleep(0.001)
                 end = min(offset + chunk_size, blast_bytes)
-                ser.write(payload[offset:end])
+                link.tx.write(payload[offset:end])
                 offset = end
         else:
-            ser.write(payload)
-        ser.flush()
+            link.tx.write(payload)
+        link.tx.flush()
         tx_elapsed = time.perf_counter() - t0
 
         drain_deadline = time.monotonic() + timeout_s
@@ -272,16 +299,36 @@ def run_blast_test(
 
     if rx == payload:
         print(
-            f"  [PASS] Blast {blast_bytes} B (TX {tx_elapsed:.2f} s, total {total_elapsed:.2f} s): "
+            f"  [PASS] {link.prefix}Blast {blast_bytes} B (TX {tx_elapsed:.2f} s, total {total_elapsed:.2f} s): "
             f"0 drops, {bps / 1000.0:.2f} kbps ({(bps / baud) * 100.0:.1f}% of {baud} baud)"
         )
         return True
 
     print(
-        f"  [FAIL] Blast {blast_bytes} B: got {len(rx)} B "
+        f"  [FAIL] {link.prefix}Blast {blast_bytes} B: got {len(rx)} B "
         f"(dropped {blast_bytes - len(rx)} B, first mismatch at byte {_first_diff(payload, rx)})"
     )
     return False
+
+
+def run_both_directions(
+    links: List[Link], test: Callable[[Link], Tuple[bool, float, int]]
+) -> List[Tuple[bool, float, int]]:
+    """Run a throughput test on every link at the same time (full duplex)."""
+    results: List[Tuple[bool, float, int]] = [(False, 0.0, 0)] * len(links)
+
+    def worker(idx: int) -> None:
+        try:
+            results[idx] = test(links[idx])
+        except Exception as exc:  # a dead thread must count as a failure
+            print(f"  [FAIL] {links[idx].prefix}{type(exc).__name__}: {exc}")
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(len(links))]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    return results
 
 
 def _build_unicode_corpus(stride: int = 1) -> str:
@@ -295,7 +342,7 @@ def _build_unicode_corpus(stride: int = 1) -> str:
 
 
 def run_unicode_sweep(
-    ser: serial.Serial,
+    link: Link,
     baud: int,
     timeout_s: float,
     max_inflight: int,
@@ -309,8 +356,7 @@ def run_unicode_sweep(
     for enc in ("utf-8", "utf-16-le", "utf-32-be"):
         payload = corpus.encode(enc)
         total = len(payload)
-        ser.reset_input_buffer()
-        ser.reset_output_buffer()
+        link.reset()
 
         rx_buf = bytearray()
         stop_event = threading.Event()
@@ -318,8 +364,8 @@ def run_unicode_sweep(
 
         def rx_worker() -> None:
             while not stop_event.is_set():
-                waiting = ser.in_waiting
-                data = ser.read(waiting if waiting > 0 else 1)
+                waiting = link.rx.in_waiting
+                data = link.rx.read(waiting if waiting > 0 else 1)
                 if data:
                     with rx_lock:
                         rx_buf.extend(data)
@@ -344,7 +390,7 @@ def run_unicode_sweep(
                         time.sleep(0.001)
 
                 end = min(offset + chunk_size, total)
-                ser.write(payload[offset:end])
+                link.tx.write(payload[offset:end])
                 offset = end
 
                 now = time.perf_counter()
@@ -352,10 +398,10 @@ def run_unicode_sweep(
                     with rx_lock:
                         cur_rx = len(rx_buf)
                     pct = (cur_rx * 100.0) / total
-                    print(f"    [{enc}] {cur_rx}/{total} B ({pct:.1f}%)")
+                    print(f"    {link.prefix}[{enc}] {cur_rx}/{total} B ({pct:.1f}%)")
                     last_report = now
 
-            ser.flush()
+            link.tx.flush()
             drain_deadline = time.monotonic() + timeout_s
             last_len = 0
             while time.monotonic() < drain_deadline:
@@ -375,25 +421,131 @@ def run_unicode_sweep(
         rx = bytes(rx_buf)
         if rx != payload:
             print(
-                f"  [FAIL] Full {enc} sweep ({total} B): got {len(rx)} B "
+                f"  [FAIL] {link.prefix}Full {enc} sweep ({total} B): got {len(rx)} B "
                 f"(first mismatch at byte {_first_diff(payload, rx)})"
             )
             all_ok = False
         else:
             kbps = (total * 8.0) / elapsed / 1000.0
             print(
-                f"  [PASS] Full {enc} sweep: {total} B verified in {elapsed:.2f} s "
+                f"  [PASS] {link.prefix}Full {enc} sweep: {total} B verified in {elapsed:.2f} s "
                 f"({kbps:.2f} kbps, {(kbps * 1000.0 / baud) * 100.0:.1f}% of {baud} baud)"
             )
 
     return all_ok
 
 
+def run_all(args: argparse.Namespace, links: List[Link], record: Callable[..., None]) -> bool:
+    """Run every selected test section on the given link(s)."""
+    unicode_sample = "你好世界 🚀 Café naïve 日本語 한국어 ∑∫√∞\r\n"
+    utf8_block = (unicode_sample * 40).encode("utf-8")
+    utf16_block = (unicode_sample * 15).encode("utf-16-le")
+    utf32_block = (unicode_sample * 8).encode("utf-32-be")
+
+    ok = True
+    print("\n1. Correctness tests:")
+    cases = [
+        ("1-byte ping", b"A"),
+        ("ASCII line", b"Hello Wireless UART!\r\n"),
+        ("UTF-8 Unicode line", unicode_sample.encode("utf-8")),
+        ("UTF-16LE Unicode block", utf16_block),
+        ("UTF-32BE Unicode block", utf32_block),
+        ("Long UTF-8 mixed-script block", utf8_block),
+        ("All 256 byte values (0x00..0xFF)", bytes(range(256))),
+        ("Long binary pattern (4096 B)", bytes(range(256)) * 16),
+    ]
+    for link in links:
+        for name, data in cases:
+            passed, elapsed = run_correctness_case(link, name, data, args.timeout)
+            ok = ok and passed
+            record(link, "correctness", name, passed, len(data), f"{elapsed:.4f}")
+
+    print("\n2. Latency test:")
+    for link in links:
+        t0 = time.perf_counter()
+        passed = run_latency_test(link, args.pings, args.timeout)
+        ok = ok and passed
+        record(link, "latency", f"{'oneway' if link.two_port else 'rtt'}_{args.pings}_pings",
+               passed, "", f"{time.perf_counter() - t0:.4f}")
+
+    # Each entry is a set of links that run at the same time
+    runs = [[link] for link in links]
+    if len(links) > 1:
+        runs.append(links)
+
+    best_inflight = 4096
+    if args.duration > 0:
+        print(f"\n3. Sustained throughput sweep ({args.duration:.0f}s per window: {args.inflight}):")
+        sweep_results = []
+        best_kbps = -1.0
+        for win in args.inflight:
+            win_ok = True
+            win_kbps = 0.0
+            for run in runs:
+                duplex = len(run) > 1
+                results = run_both_directions(
+                    run,
+                    lambda link: run_sustained_duration_test(
+                        link, args.duration, args.baud, args.timeout, max_inflight=win
+                    ),
+                )
+                total = sum(kbps for _, kbps, _ in results)
+                win_ok = win_ok and all(passed for passed, _, _ in results)
+                win_kbps = max(win_kbps, total)
+                for link, (passed, kbps, nbytes) in zip(run, results):
+                    record(link, "sustained_duplex" if duplex else "sustained_sweep",
+                           f"window_{win}", passed, nbytes, f"{args.duration:.2f}",
+                           f"{kbps:.2f}", win)
+                label = "both ways" if duplex else run[0].label
+                sweep_results.append(
+                    (win, label, all(p for p, _, _ in results), total, sum(n for _, _, n in results))
+                )
+                time.sleep(0.2)
+            ok = ok and win_ok
+            if win_ok and win_kbps > best_kbps:
+                best_kbps = win_kbps
+                best_inflight = win
+
+        print("\n   Sweep Summary:")
+        for win, label, passed, kbps, nbytes in sweep_results:
+            status = "PASS" if passed else "FAIL"
+            print(f"     max-inflight={win:6d} B {label:9s} -> [{status}] {kbps:7.2f} kbps ({nbytes} B)")
+
+    if args.blast_kilobytes > 0:
+        size = args.blast_kilobytes * 1024
+        print(f"\n4. Blast stress test ({args.blast_kilobytes} kB, max-inflight={best_inflight} B):")
+
+        def blast(link: Link) -> Tuple[bool, float, int]:
+            t0 = time.perf_counter()
+            passed = run_blast_test(link, size, args.baud, args.timeout, max_inflight=best_inflight)
+            return passed, time.perf_counter() - t0, size
+
+        for run in runs:
+            for link, (passed, elapsed, _) in zip(run, run_both_directions(run, blast)):
+                ok = ok and passed
+                kbps = f"{size * 8.0 / elapsed / 1000.0:.2f}" if passed and elapsed > 0 else ""
+                record(link, "blast_duplex" if len(run) > 1 else "blast",
+                       f"blast_{args.blast_kilobytes}kB", passed, size, f"{elapsed:.4f}",
+                       kbps, best_inflight)
+
+    if args.full_unicode:
+        print(f"\n5. Full Unicode sweep (UTF-8 / UTF-16LE / UTF-32BE, max-inflight={best_inflight} B):")
+        for link in links:
+            t0 = time.perf_counter()
+            passed = run_unicode_sweep(link, args.baud, args.timeout, best_inflight, args.unicode_stride)
+            ok = ok and passed
+            record(link, "full_unicode", f"stride_{args.unicode_stride}", passed, "",
+                   f"{time.perf_counter() - t0:.4f}", "", best_inflight)
+
+    return ok
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Correctness & performance test for wireless_uart (Peripheral TX<->RX loopback)."
+        description="Correctness & performance test for wireless_uart (far side jumpered, or on --port2)."
     )
-    parser.add_argument("--port", required=True, help="Serial port wired to Central UART0")
+    parser.add_argument("--port", required=True, help="Serial port wired to the first board's UART0")
+    parser.add_argument("--port2", default=None, help="Serial port wired to the second board's UART0; tests both directions. Without it, the second board must have TXD jumpered to RXD")
     parser.add_argument("--baud", type=int, default=115200, help="UART0 baud rate (default: 115200)")
     parser.add_argument("--pings", type=int, default=50, help="Number of RTT pings (default: 50)")
     parser.add_argument("--duration", type=float, default=15.0, help="Seconds per sustained sweep step (default: 15, 0=skip)")
@@ -405,101 +557,41 @@ def main() -> int:
     parser.add_argument("--csv", default=None, help="Optional CSV output path for test results")
     args = parser.parse_args()
 
+    if args.port2 and os.path.realpath(args.port2) == os.path.realpath(args.port):
+        parser.error("--port2 must be a different port than --port")
+
     csv_rows: List[List[Any]] = []
     ts_str = time.strftime("%Y-%m-%d %H:%M:%S")
 
-    print(f"Opening {args.port} at {args.baud} baud...")
-    with serial.Serial(args.port, baudrate=args.baud, timeout=0.1) as ser:
+    mode = "two-port" if args.port2 else "bridged"
+
+    def record(link: Optional[Link], section: str, name: str, passed: bool, nbytes: Any = "",
+               duration: str = "", kbps: str = "", window: Any = "") -> None:
+        details = mode if link is None or not link.label else f"{mode} {link.label}"
+        csv_rows.append([ts_str, args.baud, section, name, "PASS" if passed else "FAIL",
+                         nbytes, duration, kbps, window, details])
+
+    ports: List[serial.Serial] = []
+    try:
+        for path in filter(None, (args.port, args.port2)):
+            print(f"Opening {path} at {args.baud} baud...")
+            ports.append(serial.Serial(path, baudrate=args.baud, timeout=0.1))
         time.sleep(0.1)
-        ser.reset_input_buffer()
-        ser.reset_output_buffer()
+        for port in ports:
+            port.reset_input_buffer()
+            port.reset_output_buffer()
 
-        unicode_sample = "你好世界 🚀 Café naïve 日本語 한국어 ∑∫√∞\r\n"
-        utf8_block = (unicode_sample * 40).encode("utf-8")
-        utf16_block = (unicode_sample * 15).encode("utf-16-le")
-        utf32_block = (unicode_sample * 8).encode("utf-32-be")
+        if args.port2:
+            links = [Link(ports[0], ports[1], "A->B"), Link(ports[1], ports[0], "B->A")]
+            print(f"Two-port mode: A={args.port}, B={args.port2}")
+        else:
+            links = [Link(ports[0], ports[0])]
+            print("Bridged mode: the far side must have TXD jumpered to RXD")
 
-        ok = True
-        print("\n1. Correctness tests:")
-        cases = [
-            ("1-byte ping", b"A"),
-            ("ASCII line", b"Hello Wireless UART!\r\n"),
-            ("UTF-8 Unicode line", unicode_sample.encode("utf-8")),
-            ("UTF-16LE Unicode block", utf16_block),
-            ("UTF-32BE Unicode block", utf32_block),
-            ("Long UTF-8 mixed-script block", utf8_block),
-            ("All 256 byte values (0x00..0xFF)", bytes(range(256))),
-            ("Long binary pattern (4096 B)", bytes(range(256)) * 16),
-        ]
-        for name, data in cases:
-            passed, elapsed = run_correctness_case(ser, name, data, args.timeout)
-            ok = ok and passed
-            csv_rows.append([
-                ts_str, args.baud, "correctness", name,
-                "PASS" if passed else "FAIL", len(data), f"{elapsed:.4f}", "", "", "",
-            ])
-
-        print("\n2. Round-trip latency test:")
-        t_lat0 = time.perf_counter()
-        lat_ok = run_latency_test(ser, args.pings, args.timeout)
-        ok = lat_ok and ok
-        csv_rows.append([
-            ts_str, args.baud, "latency", f"rtt_{args.pings}_pings",
-            "PASS" if lat_ok else "FAIL", "", f"{time.perf_counter() - t_lat0:.4f}", "", "", "",
-        ])
-
-        best_inflight = 4096
-        if args.duration > 0:
-            print(f"\n3. Sustained throughput sweep ({args.duration:.0f}s per window: {args.inflight}):")
-            sweep_results = []
-            best_kbps = -1.0
-            for win in args.inflight:
-                passed, kbps, nbytes = run_sustained_duration_test(
-                    ser, args.duration, args.baud, args.timeout, max_inflight=win
-                )
-                sweep_results.append((win, passed, kbps, nbytes))
-                ok = ok and passed
-                csv_rows.append([
-                    ts_str, args.baud, "sustained_sweep", f"window_{win}",
-                    "PASS" if passed else "FAIL", nbytes, f"{args.duration:.2f}",
-                    f"{kbps:.2f}", win, "",
-                ])
-                if passed and kbps > best_kbps:
-                    best_kbps = kbps
-                    best_inflight = win
-                time.sleep(0.2)
-
-            print("\n   Sweep Summary:")
-            for win, passed, kbps, nbytes in sweep_results:
-                status = "PASS" if passed else "FAIL"
-                print(f"     max-inflight={win:5d} B -> [{status}] {kbps:7.2f} kbps ({nbytes} B)")
-
-        if args.blast_kilobytes > 0:
-            print(f"\n4. Blast stress test ({args.blast_kilobytes} kB, max-inflight={best_inflight} B):")
-            t_b0 = time.perf_counter()
-            blast_ok = run_blast_test(
-                ser, args.blast_kilobytes * 1024, args.baud, args.timeout, max_inflight=best_inflight
-            )
-            b_elapsed = time.perf_counter() - t_b0
-            b_bytes = args.blast_kilobytes * 1024
-            b_kbps = (b_bytes * 8.0) / b_elapsed / 1000.0 if blast_ok and b_elapsed > 0 else 0.0
-            ok = blast_ok and ok
-            csv_rows.append([
-                ts_str, args.baud, "blast", f"blast_{args.blast_kilobytes}kB",
-                "PASS" if blast_ok else "FAIL", b_bytes, f"{b_elapsed:.4f}",
-                f"{b_kbps:.2f}" if blast_ok else "", best_inflight, "",
-            ])
-
-        if args.full_unicode:
-            print(f"\n5. Full Unicode sweep (UTF-8 / UTF-16LE / UTF-32BE, max-inflight={best_inflight} B):")
-            t_u0 = time.perf_counter()
-            uni_ok = run_unicode_sweep(ser, args.baud, args.timeout, best_inflight, args.unicode_stride)
-            ok = uni_ok and ok
-            csv_rows.append([
-                ts_str, args.baud, "full_unicode", f"stride_{args.unicode_stride}",
-                "PASS" if uni_ok else "FAIL", "", f"{time.perf_counter() - t_u0:.4f}",
-                "", best_inflight, "",
-            ])
+        ok = run_all(args, links, record)
+    finally:
+        for port in ports:
+            port.close()
 
     if args.csv:
         csv_path = Path(args.csv)
