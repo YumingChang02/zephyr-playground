@@ -47,6 +47,9 @@ static int cmd_wuart_status(const struct shell *sh, size_t argc, char **argv)
 	if (cfg.transport == APP_TRANSPORT_ESPNOW) {
 		shell_print(sh, "rate=%s (now %s)", rate_names[cfg.enow_rate], ble.rate);
 		shell_print(sh, "rssi=%d", ble.rssi);
+		uint8_t qdbm = espnow_uart_get_power_qdbm();
+
+		shell_print(sh, "power=%u.%02u", qdbm / 4U, (qdbm % 4U) * 25U);
 	}
 	shell_print(sh, "role=%s", cfg.role == APP_BLE_ROLE_CENTRAL ? "Central" : "Peripheral");
 	shell_print(sh, "baud=%u", cfg.uart_baudrate);
@@ -267,6 +270,37 @@ static int cmd_wuart_filter(const struct shell *sh, size_t argc, char **argv)
 		return err;
 	}
 	shell_print(sh, "OK filter=%u ns (off after a reboot)", uart_bridge_get_filter());
+	return 0;
+}
+
+static int cmd_wuart_power(const struct shell *sh, size_t argc, char **argv)
+{
+	ARG_UNUSED(argc);
+	struct app_config_data cfg;
+	char *end;
+	unsigned long dbm = strtoul(argv[1], &end, 10);
+
+	if (end == argv[1] || *end != '\0' || dbm < 2UL || dbm > 20UL) {
+		shell_error(sh, "Usage: wuart power <2..20> (dBm)");
+		return -EINVAL;
+	}
+	app_config_get(&cfg);
+	if (cfg.transport != APP_TRANSPORT_ESPNOW) {
+		shell_error(sh, "Only in ESP-NOW mode");
+		return -ENOTSUP;
+	}
+
+	int err = espnow_uart_set_power((uint8_t)dbm);
+
+	if (err) {
+		shell_error(sh, "espnow_uart_set_power failed: %d", err);
+		return err;
+	}
+
+	uint8_t qdbm = espnow_uart_get_power_qdbm();
+
+	shell_print(sh, "OK power=%u.%02u dBm (default again after a reboot)", qdbm / 4U,
+		    (qdbm % 4U) * 25U);
 	return 0;
 }
 
@@ -618,6 +652,8 @@ SHELL_STATIC_SUBCMD_SET_CREATE(sub_wuart,
 		      cmd_wuart_loop, 2, 0),
 	SHELL_CMD_ARG(filter, NULL, "Ignore pulses on UART0 RX shorter than <0..300> ns",
 		      cmd_wuart_filter, 2, 0),
+	SHELL_CMD_ARG(power, NULL, "Limit ESP-NOW transmit power <2..20> dBm",
+		      cmd_wuart_power, 2, 0),
 	SHELL_CMD_ARG(tlog, NULL, "Set verbose packet logging <on|off>", cmd_wuart_tlog, 2, 0),
 	SHELL_CMD_ARG(txwin, NULL, "Set & save ARQ in-flight window (1..12)", cmd_wuart_txwin, 2, 0),
 	SHELL_CMD_ARG(adapt, NULL, "Set & save tier retry thresholds <hi%> <lo%>", cmd_wuart_adapt, 3, 0),

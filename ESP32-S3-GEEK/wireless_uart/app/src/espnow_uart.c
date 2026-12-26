@@ -1187,6 +1187,31 @@ int espnow_uart_set_channel(uint8_t channel)
 	return 0;
 }
 
+int espnow_uart_set_power(uint8_t dbm)
+{
+	if (dbm < 2U || dbm > 20U) {
+		return -EINVAL;
+	}
+
+	esp_err_t err = esp_wifi_set_max_tx_power((int8_t)(dbm * 4U));
+
+	if (err != ESP_OK) {
+		LOG_ERR("esp_wifi_set_max_tx_power(%u dBm) failed: %d", dbm, err);
+		return -EIO;
+	}
+	return 0;
+}
+
+uint8_t espnow_uart_get_power_qdbm(void)
+{
+	int8_t qdbm = 0;
+
+	if (esp_wifi_get_max_tx_power(&qdbm) != ESP_OK || qdbm < 0) {
+		return 0;
+	}
+	return (uint8_t)qdbm;
+}
+
 void espnow_uart_set_rate(enum app_enow_rate mode)
 {
 	rate_mode = mode;

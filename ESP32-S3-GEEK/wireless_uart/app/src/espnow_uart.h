@@ -79,6 +79,16 @@ uint8_t espnow_uart_get_channel(void);
 void espnow_uart_set_rate(enum app_enow_rate mode);
 
 /**
+ * @brief Set the highest transmit power (2..20 dBm). Not saved.
+ */
+int espnow_uart_set_power(uint8_t dbm);
+
+/**
+ * @brief Get the highest transmit power in quarter dBm, as the radio reports it; 0 = unknown.
+ */
+uint8_t espnow_uart_get_power_qdbm(void);
+
+/**
  * @brief Submit 6-digit PIN during encrypted ESP-NOW pairing.
  */
 int espnow_uart_submit_passkey(uint32_t passkey);
