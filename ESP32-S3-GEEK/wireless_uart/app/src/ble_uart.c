@@ -632,6 +632,7 @@ int ble_uart_init(enum app_ble_role role, const char *device_name, ble_uart_rx_c
 
 	k_work_init(&restart_role_work, restart_role_handler);
 	k_work_init_delayable(&pairing_timeout_work, pairing_timeout_handler);
+	static const uint16_t ble_pkt_sizes[WUART_PKT_TIERS] = {238U, 180U, 128U, 64U};
 	static const struct wuart_arq_ops ops = {
 		.raw_send = ble_raw_send,
 		.is_ready = ble_arq_is_ready,
@@ -639,6 +640,7 @@ int ble_uart_init(enum app_ble_role role, const char *device_name, ble_uart_rx_c
 		.retx_timeout_ms = get_retx_timeout_ms,
 		.on_give_up = ble_arq_on_give_up,
 		.on_rx_data = ble_arq_on_rx_data,
+		.pkt_sizes = ble_pkt_sizes,
 		.max_fec_tier = 3U,
 		.max_pkt_tier = 3U,
 		.tag = "BLE",

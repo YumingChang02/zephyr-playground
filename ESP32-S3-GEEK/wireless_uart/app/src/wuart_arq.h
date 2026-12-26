@@ -13,7 +13,15 @@
 #define WUART_PKT_OOB 0x04U /* like DATA, but not part of the UART stream */
 #define WUART_FLAG_ACK 0x80U
 #define WUART_HDR_SIZE 8U
-#define WUART_ARQ_PKT_MAX 250U
+#define WUART_ARQ_PKT_MAX 1470U /* ESP-NOW v2; BLE stays at its own limit */
+#define WUART_ARQ_INFLIGHT_MAX 6000U /* highest max_inflight a transport may ask for */
+#define WUART_PKT_TIERS 4U
+/* Large buffers live in PSRAM when there is some. Not zeroed at boot */
+#ifdef CONFIG_ESP_SPIRAM
+#define WUART_PSRAM_BSS __attribute__((section(".ext_ram.bss")))
+#else
+#define WUART_PSRAM_BSS
+#endif
 #define WUART_TX_WIN_MAX 12U
 #define WUART_TX_WIN_DEFAULT 12U
 
@@ -26,6 +34,8 @@ struct wuart_arq_ops {
 	void (*on_rx_data)(const uint8_t *data, size_t len);
 	/* Optional: move to a slower (or faster) radio rate; false if not appropriate */
 	bool (*rate_step)(bool slower);
+	const uint16_t *pkt_sizes; /* payload of each packet-size tier, largest first */
+	uint32_t max_inflight;     /* un-ACKed bytes allowed; 0 = only tx_win limits */
 	uint8_t max_fec_tier; /* highest tiers the adaptation may use */
 	uint8_t max_pkt_tier;
 	const char *tag;

@@ -165,6 +165,17 @@ static int app_settings_set(const char *name, size_t len,
 		return rc < 0 ? rc : 0;
 	}
 
+	if (strcmp(name, "power") == 0 && len == sizeof(uint8_t)) {
+		uint8_t val = 0;
+
+		rc = read_cb(cb_arg, &val, sizeof(val));
+		if (rc >= 0 && (val == 0U || (val >= 2U && val <= 20U))) {
+			current_cfg.enow_power = val;
+		}
+		k_mutex_unlock(&cfg_lock);
+		return rc < 0 ? rc : 0;
+	}
+
 	if (strcmp(name, "otaopen") == 0 && len == sizeof(uint8_t)) {
 		uint8_t val = 0;
 
@@ -345,6 +356,12 @@ int app_config_save(const struct app_config_data *cfg)
 	err = settings_save_one("wuart/rate", &rate_val, sizeof(rate_val));
 	if (err) {
 		LOG_ERR("Failed to save enow_rate: %d", err);
+		return err;
+	}
+
+	err = settings_save_one("wuart/power", &cfg->enow_power, sizeof(cfg->enow_power));
+	if (err) {
+		LOG_ERR("Failed to save enow_power: %d", err);
 		return err;
 	}
 

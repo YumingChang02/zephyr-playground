@@ -79,9 +79,14 @@ uint8_t espnow_uart_get_channel(void);
 void espnow_uart_set_rate(enum app_enow_rate mode);
 
 /**
- * @brief Set the highest transmit power (2..20 dBm). Not saved.
+ * @brief Pin the transmit power (2..20 dBm), or 0: full power to connect, then what the peer needs.
  */
-int espnow_uart_set_power(uint8_t dbm);
+void espnow_uart_set_power(uint8_t dbm);
+
+/**
+ * @brief Estimate how strongly the peer hears this board, in dBm; 0 = unknown.
+ */
+int espnow_uart_get_peer_rssi(void);
 
 /**
  * @brief Get the highest transmit power in quarter dBm, as the radio reports it; 0 = unknown.

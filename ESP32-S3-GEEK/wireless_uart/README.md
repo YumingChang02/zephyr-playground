@@ -49,9 +49,30 @@ In `auto`, each board picks its own rate when the link opens: 2 Mbps above -82 d
 
 Pairing itself always runs at 1 Mbps, so pair the boards close together. Long Range is only used if both boards support it.
 
+## ESP-NOW Packet Size
+ESP-NOW packets are up to 1470 B (1459 B of UART data) at the 2 Mbps rate, if both boards have firmware that supports it. At 1 Mbps and Long Range, or with older firmware on the peer, they are up to 250 B. BLE packets stay at up to 244 B.
+
+- When losses persist, packets shrink in steps: `1459 B → 700 B → 238 B → 128 B`. `wuart status` shows the current `pkt_size`.
+- At most 6000 B are un-ACKed at a time, so with big packets fewer than `wuart txwin` are in flight.
+- At high baud rates, up to 10 ms of data is collected to fill a packet. At 115200 baud and below the delay is the same as before.
+
+The `SYNC`, `POWER` and PIN handshakes below are for ESP-NOW only. BLE has its own connection, pairing and power control.
+
+## ESP-NOW Transmit Power
+`wuart power <auto|2..20>` in dBm (default `auto`). It is saved. A number is used all the time, also while connecting.
+
+At 18 dBm and above, a board's own transmitter can corrupt bytes arriving on its UART0 RX pin. The radio's retries cannot repair that. So `auto` works like this:
+1. Connect and pair at 20 dBm.
+2. Once linked, the boards tell each other how much signal is lost on the way (`POWER` packets, 0x18). After three reports each board drops to the power at which the other hears it at about -65 dBm.
+3. It stays at or below 14 dBm unless the other board would hear less than -75 dBm. Far apart, reaching the peer matters more than a clean pin.
+4. If losses persist despite FEC, power goes up 6 dB at a time, to at most 14 dBm, before the rate or packet size changes. It comes down again when losses stop.
+5. If the link drops or the reports stop for 5 s, it returns to 20 dBm.
+
+`wuart status` shows the power in use and `peer_rssi`, the signal the other board gets. A peer with older firmware sends no reports, so the power then stays at 20 dBm.
+
 ## Protocol, ACK Piggybacking & Dynamic XOR FEC
 - **8-byte ARQ Header + ACK Piggybacking**: Every BLE frame uses an 8-byte header (`magic`, `type | WUART_FLAG_ACK`, `seq`, `ack_seq`, `crc16`). Pending cumulative ACKs are piggybacked onto outgoing `DATA`, `FEC`, or resent packets, with a `2 ms` delayed standalone `ACK` fallback (or immediate `ACK` every `tx_win / 2` packets) for one-way traffic.
-- **Head-Only Resend, Fast Retransmit & Reconnect Preservation**: Default `tx_win = 12` (matching the controller's 12 ACL TX buffers). Only the oldest un-ACKed packet is resent: immediately (once) after 3 duplicate ACKs, otherwise on timeout. The receiver buffers out-of-order packets in `fec_rx_ring`. Un-ACKed `tx_win` payloads and PSRAM RX data (`1792 KB` `.ext_ram.bss`) are preserved, in order, across reconnects; packets whose ACK was lost at that moment may be delivered twice.
+- **Head-Only Resend, Fast Retransmit & Reconnect Preservation**: Default `tx_win = 12` (matching the controller's 12 ACL TX buffers). Only the oldest un-ACKed packet is resent: immediately (once) after 3 duplicate ACKs, otherwise on timeout. The receiver buffers out-of-order packets in `fec_rx_ring`. Un-ACKed `tx_win` payloads and PSRAM RX data (`1664 KB` `.ext_ram.bss`) are preserved, in order, across reconnects; packets whose ACK was lost at that moment may be delivered twice.
 - **ESP-NOW Session Handshake (`SYNC`, 0x16)**: Each side picks a random session ID whenever its ARQ state restarts (boot, give-up). Data flows only after both sides have echoed each other's ID, so a reboot or long outage resets sequence numbers on both ends together.
 - **ESP-NOW PIN Pairing (`PAKE`, 0x17)**: With `wuart sec on`, the 6-digit PIN authenticates an EC J-PAKE (P-256) exchange that yields the CCMP key. A recorded pairing cannot be used to guess the PIN, and the Peripheral shows a new PIN after each failed attempt.
 - **Compatibility**: Both boards must run the same firmware generation. PIN bonds made by older firmware are ignored and must be paired again.

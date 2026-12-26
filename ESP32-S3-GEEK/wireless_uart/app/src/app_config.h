@@ -34,6 +34,7 @@ struct app_config_data {
 	uint8_t wifi_channel;
 	bool pin_required;
 	enum app_enow_rate enow_rate;
+	uint8_t enow_power; /* dBm; 0 = automatic */
 	bool ota_open; /* accept updates over an unencrypted link */
 };
 

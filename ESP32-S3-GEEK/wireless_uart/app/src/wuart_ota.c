@@ -449,7 +449,7 @@ static const char *do_push(void)
 {
 	struct msg_req req = {.op = OP_REQ, .version = OTA_VERSION};
 	struct msg_status st = {0};
-	uint8_t pkt[WUART_ARQ_PKT_MAX];
+	static uint8_t pkt[WUART_ARQ_PKT_MAX]; /* too big for the stack; OTA thread only */
 	struct msg_data *dm = (struct msg_data *)pkt;
 	uint32_t off = 0U;
 	bool started = false;

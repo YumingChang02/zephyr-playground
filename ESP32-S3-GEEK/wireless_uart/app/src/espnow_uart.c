@@ -19,18 +19,44 @@ LOG_MODULE_REGISTER(espnow_uart, LOG_LEVEL_INF);
 #define ENOW_PKT_HELLO_ACK 0x15U
 #define ENOW_PKT_SYNC 0x16U
 #define ENOW_PKT_PAKE 0x17U
-#define ENOW_PKT_MAX ESP_NOW_MAX_DATA_LEN /* 250 B */
+#define ENOW_PKT_POWER 0x18U /* older firmware ignores it */
+#define ENOW_PKT_SMALL ESP_NOW_MAX_DATA_LEN  /* 250 B: ESP-NOW v1 */
+#define ENOW_PKT_MAX ESP_NOW_MAX_DATA_LEN_V2 /* 1470 B */
+BUILD_ASSERT(ENOW_PKT_MAX <= WUART_ARQ_PKT_MAX);
 #define ENOW_RX_QUEUE_LEN 32
 
 #define ENOW_HELLO_FLAG_PIN_REQ 0x01U
 #define ENOW_SYNC_FLAG_REPLY 0x01U
+#define ENOW_SYNC_FLAG_BIG 0x04U /* sender can receive ENOW_PKT_MAX */
 #define ENOW_SYNC_FLAG_LR 0x02U /* sender can receive the Long Range rate */
+
+/* Un-ACKed bytes: enough to keep the radio busy, and fits in the peer's UART TX buffer */
+#define ENOW_INFLIGHT_MAX WUART_ARQ_INFLIGHT_MAX
+#define ENOW_RETX_BIG_MS 120U /* both boards may have a full window of big packets queued */
 
 /* Move to a slower rate below these signal levels; back up once this much better */
 #define ENOW_RSSI_1M_DBM (-82)
 #define ENOW_RSSI_LR_DBM (-88)
 #define ENOW_RSSI_HYST_DB 6
 #define ENOW_NOISE_HINT_MS 60000
+
+/*
+ * Automatic transmit power: connect at full power, then use only what the peer needs.
+ * Strong bursts corrupt UART0 RX on this board (seen from 18 dBm), so stay at or below
+ * ENOW_POWER_CLEAN_DBM unless the peer would hear less than ENOW_POWER_WEAK_DBM.
+ */
+#define ENOW_POWER_MIN_DBM 2
+#define ENOW_POWER_MAX_DBM 20
+#define ENOW_POWER_CLEAN_DBM 14
+#define ENOW_POWER_TARGET_DBM (-65) /* wanted signal at the peer */
+#define ENOW_POWER_WEAK_DBM (-75)
+#define ENOW_POWER_HYST_DB 3
+#define ENOW_POWER_BOOST_DB 6 /* added to the target each time losses persist */
+#define ENOW_POWER_CONFIRM 3U /* peer reports needed before lowering */
+#define ENOW_POWER_FAST_TRIES 10U
+#define ENOW_POWER_FAST_MS 200U
+#define ENOW_POWER_SLOW_MS 1000U
+#define ENOW_POWER_LOST_MS 5000
 
 #define ENOW_BEACON_MS 500U
 #define ENOW_SYNC_FAST_MS 200U
@@ -64,6 +90,12 @@ struct enow_sync_payload {
 	uint8_t flags;
 } __packed;
 
+/* Lets the receiver work out the path loss, and tells it the loss in the other direction */
+struct enow_power_payload {
+	int8_t tx_dbm;   /* power this packet is sent with */
+	uint8_t loss_db; /* path loss from the receiver to the sender; 0 = unknown */
+} __packed;
+
 /* Lock-step PIN key exchange: Central sends a step, Peripheral answers the same step */
 struct enow_pake_payload {
 	uint8_t dst[ESP_NOW_ETH_ALEN];
@@ -86,11 +118,13 @@ enum {
 	CMD_PASSKEY,
 	CMD_CANCEL,
 	CMD_RATE,
+	CMD_POWER,
 };
 
 static const uint8_t bcast_mac[ESP_NOW_ETH_ALEN] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
 
-K_MSGQ_DEFINE(enow_rx_msgq, sizeof(struct enow_rx_msg), ENOW_RX_QUEUE_LEN, 4);
+static struct k_msgq enow_rx_msgq;
+static char enow_rx_buf[ENOW_RX_QUEUE_LEN * sizeof(struct enow_rx_msg)] __aligned(4) WUART_PSRAM_BSS;
 static atomic_t rxq_drops;
 static atomic_t radio_sent;
 static atomic_t radio_noack;
@@ -141,9 +175,20 @@ static enum enow_rate rate_auto;     /* choice of the automatic mode */
 static atomic_t rate_req;            /* next rate_auto, for CMD_RATE */
 static bool local_lr;
 static bool peer_lr;
+static bool local_big; /* ESP-NOW v2 */
+static bool peer_big;
 static bool sync_probe_lr;
 static bool peer_encrypted;
 static int16_t rssi_q4; /* smoothed peer signal, dBm * 16; 0 = unknown */
+
+static uint8_t power_mode;       /* user setting: fixed dBm, 0 = auto */
+static int power_dbm;            /* applied; 0 = not set yet */
+static int16_t loss_in_q4;       /* smoothed path loss from the peer, dB * 16; 0 = unknown */
+static uint8_t loss_out;         /* path loss to the peer, as it reports it; 0 = unknown */
+static uint32_t power_reports;   /* received since the link opened or went quiet */
+static uint32_t power_tries;     /* sent since the link opened */
+static int64_t power_report_ms;  /* last one received */
+static atomic_t power_boost;     /* dB */
 
 static bool pairing_open;
 static enum wuart_pin_ui_mode pin_mode;
@@ -176,6 +221,7 @@ static struct k_work_delayable beacon_work;
 static struct k_work_delayable sync_work;
 static struct k_work_delayable pairing_timeout_work;
 static struct k_work_delayable pake_work;
+static struct k_work_delayable power_work;
 static struct k_work rx_work;
 static struct k_work cmd_work;
 
@@ -216,14 +262,20 @@ static bool enow_arq_is_ready(void)
 	return peer_ready;
 }
 
+/* Big packets only at 2 Mbps: on a weak link they are in the air too long */
+static bool big_packets(void)
+{
+	return local_big && peer_big && rate_cur == RATE_2M;
+}
+
 static size_t enow_arq_max_raw_frame(void)
 {
-	return ENOW_PKT_MAX;
+	return big_packets() ? ENOW_PKT_MAX : ENOW_PKT_SMALL;
 }
 
 static uint32_t enow_arq_retx_timeout_ms(void)
 {
-	return rates[rate_cur].retx_ms;
+	return big_packets() ? ENOW_RETX_BIG_MS : rates[rate_cur].retx_ms;
 }
 
 static void enow_arq_on_give_up(void)
@@ -333,6 +385,75 @@ static void pick_auto_rate(void)
 	}
 }
 
+/* ---- Transmit power ---- */
+
+static int wanted_power(void)
+{
+	if (power_mode != 0U) {
+		return power_mode;
+	}
+	if (!peer_ready || pairing_open || loss_out == 0U || power_reports < ENOW_POWER_CONFIRM) {
+		return ENOW_POWER_MAX_DBM;
+	}
+
+	int need = ENOW_POWER_TARGET_DBM + (int)atomic_get(&power_boost) + loss_out;
+
+	if (need > ENOW_POWER_CLEAN_DBM) {
+		need = MAX(ENOW_POWER_CLEAN_DBM, ENOW_POWER_WEAK_DBM + loss_out);
+	}
+	need = CLAMP(need, ENOW_POWER_MIN_DBM, ENOW_POWER_MAX_DBM);
+
+	/* Raise at once, but lower only for a clear gain */
+	if (need < power_dbm && need > power_dbm - ENOW_POWER_HYST_DB &&
+	    (power_dbm <= ENOW_POWER_CLEAN_DBM || need > ENOW_POWER_CLEAN_DBM)) {
+		return power_dbm;
+	}
+	return need;
+}
+
+static void apply_power(void)
+{
+	int dbm = wanted_power();
+
+	if (dbm == power_dbm) {
+		return;
+	}
+
+	esp_err_t err = esp_wifi_set_max_tx_power((int8_t)(dbm * 4));
+
+	if (err != ESP_OK) {
+		LOG_ERR("esp_wifi_set_max_tx_power(%d dBm) failed: %d", dbm, err);
+		return;
+	}
+	LOG_INF("ESP-NOW power: %d dBm (%s, path loss %u dB)", dbm,
+		power_mode == 0U ? "auto" : "fixed", loss_out);
+	power_dbm = dbm;
+}
+
+static void forget_power_reports(void)
+{
+	loss_in_q4 = 0;
+	loss_out = 0U;
+	power_reports = 0U;
+}
+
+/*
+ * Losses that FEC could not cover: a stronger signal beats interference better than
+ * a slower rate. Called from the adaptation thread.
+ */
+static bool power_step(bool up)
+{
+	int boost = (int)atomic_get(&power_boost);
+
+	if (power_mode != 0U || (up && power_dbm >= ENOW_POWER_CLEAN_DBM) || (!up && boost == 0)) {
+		return false;
+	}
+	boost += up ? ENOW_POWER_BOOST_DB : -ENOW_POWER_BOOST_DB;
+	atomic_set(&power_boost, boost);
+	post_cmd(CMD_POWER);
+	return true;
+}
+
 /*
  * Adaptation hook. A slower rate only helps a weak signal; against interference it
  * just makes every packet a bigger target, so then packets shrink instead.
@@ -344,8 +465,11 @@ static bool enow_arq_rate_step(bool slower)
 	enum enow_rate cur = rate_auto;
 	enum enow_rate next = cur;
 
+	if (slower && power_step(true)) {
+		return true;
+	}
 	if (rate_mode != APP_ENOW_RATE_AUTO || rssi == 0) {
-		return false;
+		return !slower && power_step(false);
 	}
 	if (slower) {
 		if (cur == RATE_2M && rssi <= ENOW_RSSI_1M_DBM) {
@@ -366,7 +490,7 @@ static bool enow_arq_rate_step(bool slower)
 		}
 	}
 	if (next == cur) {
-		return false;
+		return !slower && power_step(false);
 	}
 	atomic_set(&rate_req, next);
 	post_cmd(CMD_RATE);
@@ -385,7 +509,7 @@ static uint32_t rand32(void)
 
 static void send_ctrl(const uint8_t *dst_mac, uint8_t type, const void *payload, size_t len)
 {
-	uint8_t pkt[ENOW_PKT_MAX];
+	uint8_t pkt[ENOW_PKT_SMALL];
 	size_t plen = wuart_arq_build_pkt(pkt, type, 0, 0, payload, len);
 
 	(void)enow_raw_send_mac(dst_mac, pkt, plen);
@@ -433,10 +557,61 @@ static void send_sync(bool want_reply)
 		.sid = local_sid,
 		.echo = peer_sid,
 		.flags = (want_reply ? ENOW_SYNC_FLAG_REPLY : 0U) |
-			 (local_lr ? ENOW_SYNC_FLAG_LR : 0U),
+			 (local_lr ? ENOW_SYNC_FLAG_LR : 0U) |
+			 (local_big ? ENOW_SYNC_FLAG_BIG : 0U),
 	};
 
 	send_ctrl(peer_mac, ENOW_PKT_SYNC, &sp, sizeof(sp));
+}
+
+static void power_work_handler(struct k_work *work)
+{
+	ARG_UNUSED(work);
+
+	if (!peer_ready) {
+		return;
+	}
+	if (power_reports > 0U && k_uptime_get() - power_report_ms > ENOW_POWER_LOST_MS) {
+		LOG_WRN("ESP-NOW peer went quiet; back to full power");
+		forget_power_reports();
+	}
+	/* Before the report, so that it states the power it is sent with */
+	apply_power();
+
+	struct enow_power_payload pp = {
+		.tx_dbm = (int8_t)power_dbm,
+		.loss_db = (uint8_t)(loss_in_q4 / 16),
+	};
+
+	send_ctrl(peer_mac, ENOW_PKT_POWER, &pp, sizeof(pp));
+	if (power_tries < ENOW_POWER_FAST_TRIES) {
+		power_tries++;
+		enow_schedule(&power_work, K_MSEC(ENOW_POWER_FAST_MS));
+	} else {
+		enow_schedule(&power_work, K_MSEC(ENOW_POWER_SLOW_MS));
+	}
+}
+
+static void handle_power(const struct enow_power_payload *pp, int rssi)
+{
+	if (!peer_ready || rssi >= 0 || pp->tx_dbm < ENOW_POWER_MIN_DBM ||
+	    pp->tx_dbm > ENOW_POWER_MAX_DBM) {
+		return;
+	}
+
+	int sample = CLAMP(pp->tx_dbm - rssi, 1, 127) * 16;
+
+	/* Follow a fading signal quickly and an improving one slowly */
+	if (loss_in_q4 == 0) {
+		loss_in_q4 = (int16_t)sample;
+	} else {
+		loss_in_q4 += (int16_t)((sample - loss_in_q4) / (sample > loss_in_q4 ? 2 : 8));
+	}
+	loss_out = MIN(pp->loss_db, 127U);
+	power_report_ms = k_uptime_get();
+	if (loss_out != 0U) {
+		power_reports++;
+	}
 }
 
 /* Close the link, restart ARQ numbering and negotiate a new session with peer_mac */
@@ -447,6 +622,9 @@ static void link_start(void)
 	new_local_sid();
 	peer_sid = 0U;
 	sync_tries = 0U;
+	forget_power_reports();
+	atomic_set(&power_boost, 0);
+	apply_power();
 	enow_schedule(&sync_work, K_NO_WAIT);
 }
 
@@ -474,6 +652,7 @@ static void handle_sync(const uint8_t *src, const struct enow_sync_payload *sp)
 	}
 
 	peer_lr = (sp->flags & ENOW_SYNC_FLAG_LR) != 0U;
+	peer_big = (sp->flags & ENOW_SYNC_FLAG_BIG) != 0U;
 	if (sp->sid != peer_sid) {
 		if (peer_ready) {
 			LOG_INF("ESP-NOW peer restarted its session; resyncing");
@@ -494,6 +673,8 @@ static void handle_sync(const uint8_t *src, const struct enow_sync_payload *sp)
 		apply_link_rate();
 		peer_ready = true;
 		LOG_INF("ESP-NOW link ready");
+		power_tries = 0U;
+		enow_schedule(&power_work, K_NO_WAIT);
 		wuart_arq_on_ready();
 	}
 }
@@ -813,7 +994,7 @@ static void handle_rx_msg(const struct enow_rx_msg *msg)
 
 	uint8_t type = msg->data[1];
 
-	if (type < ENOW_PKT_HELLO || type > ENOW_PKT_PAKE) {
+	if (type < ENOW_PKT_HELLO || type > ENOW_PKT_POWER) {
 		if (peer_ready && memcmp(msg->src_addr, peer_mac, ESP_NOW_ETH_ALEN) == 0) {
 			wuart_arq_on_rx_frame(msg->data, msg->len);
 		}
@@ -832,6 +1013,11 @@ static void handle_rx_msg(const struct enow_rx_msg *msg)
 	if (type == ENOW_PKT_SYNC) {
 		if (len == sizeof(struct enow_sync_payload)) {
 			handle_sync(msg->src_addr, (const struct enow_sync_payload *)payload);
+		}
+	} else if (type == ENOW_PKT_POWER) {
+		if (len == sizeof(struct enow_power_payload) && peer_known &&
+		    memcmp(msg->src_addr, peer_mac, ESP_NOW_ETH_ALEN) == 0) {
+			handle_power((const struct enow_power_payload *)payload, msg->rssi);
 		}
 	} else if (type == ENOW_PKT_PAKE) {
 		const struct enow_pake_payload *pp = (const struct enow_pake_payload *)payload;
@@ -854,7 +1040,7 @@ static void handle_rx_msg(const struct enow_rx_msg *msg)
 static void rx_work_handler(struct k_work *work)
 {
 	ARG_UNUSED(work);
-	struct enow_rx_msg msg;
+	static struct enow_rx_msg msg; /* too big for the stack */
 
 	while (k_msgq_get(&enow_rx_msgq, &msg, K_NO_WAIT) == 0) {
 		handle_rx_msg(&msg);
@@ -867,7 +1053,7 @@ static void espnow_recv_cb(const esp_now_recv_info_t *info, const uint8_t *data,
 		return;
 	}
 
-	struct enow_rx_msg msg;
+	static struct enow_rx_msg msg; /* too big for the stack; one Wi-Fi task */
 
 	memcpy(msg.src_addr, info->src_addr, ESP_NOW_ETH_ALEN);
 	msg.len = (uint16_t)len;
@@ -908,6 +1094,7 @@ static void do_start_pairing(void)
 		pin_mode = WUART_PIN_NONE;
 		display_pin = 0;
 	}
+	apply_power();
 	enow_schedule(&pairing_timeout_work, K_SECONDS(CONFIG_APP_BLE_PAIRING_TIMEOUT_SEC));
 	enow_schedule(&beacon_work, K_NO_WAIT);
 	LOG_INF("ESP-NOW pairing window OPEN for %d seconds", CONFIG_APP_BLE_PAIRING_TIMEOUT_SEC);
@@ -932,6 +1119,8 @@ static void do_clear_bonds(void)
 	close_pairing();
 	app_config_clear_enow_bond();
 	wuart_arq_reset();
+	forget_power_reports();
+	apply_power();
 	if (cfg.pin_required && active_role == APP_BLE_ROLE_PERIPHERAL) {
 		show_new_pin();
 	}
@@ -962,6 +1151,9 @@ static void cmd_work_handler(struct k_work *work)
 			apply_link_rate();
 		}
 	}
+	if (atomic_test_and_clear_bit(&cmd_flags, CMD_POWER)) {
+		apply_power();
+	}
 	if (atomic_test_and_clear_bit(&cmd_flags, CMD_PASSKEY)) {
 		pake_central_start((uint32_t)atomic_get(&cmd_passkey));
 	}
@@ -982,6 +1174,7 @@ int espnow_uart_init(enum app_ble_role role, const char *device_name, ble_uart_r
 	strncpy(local_name, device_name ? device_name : "ESP32S3-WUART", sizeof(local_name) - 1);
 	local_name[sizeof(local_name) - 1] = '\0';
 
+	static const uint16_t pkt_sizes[WUART_PKT_TIERS] = {1459U, 700U, 238U, 128U};
 	static const struct wuart_arq_ops ops = {
 		.raw_send = enow_arq_raw_send,
 		.is_ready = enow_arq_is_ready,
@@ -991,11 +1184,14 @@ int espnow_uart_init(enum app_ble_role role, const char *device_name, ble_uart_r
 		.on_rx_data = enow_arq_on_rx_data,
 		.rate_step = enow_arq_rate_step,
 		.max_fec_tier = 2U, /* N=6: ESP-NOW already retries in hardware */
-		.max_pkt_tier = 2U, /* 128 B: smaller costs more airtime than it saves */
+		.pkt_sizes = pkt_sizes,
+		.max_inflight = ENOW_INFLIGHT_MAX,
+		.max_pkt_tier = 3U, /* 128 B: smaller costs more airtime than it saves */
 		.tag = "ESP-NOW",
 		.wq = &enow_wq,
 	};
 
+	k_msgq_init(&enow_rx_msgq, enow_rx_buf, sizeof(struct enow_rx_msg), ENOW_RX_QUEUE_LEN);
 	k_work_queue_init(&enow_wq);
 	k_work_queue_start(&enow_wq, enow_wq_stack, K_THREAD_STACK_SIZEOF(enow_wq_stack),
 			   ENOW_WQ_PRIO, NULL);
@@ -1007,6 +1203,7 @@ int espnow_uart_init(enum app_ble_role role, const char *device_name, ble_uart_r
 	k_work_init(&cmd_work, cmd_work_handler);
 	k_work_init_delayable(&sync_work, sync_work_handler);
 	k_work_init_delayable(&pake_work, pake_work_handler);
+	k_work_init_delayable(&power_work, power_work_handler);
 	k_work_init_delayable(&beacon_work, beacon_work_handler);
 	k_work_init_delayable(&pairing_timeout_work, pairing_timeout_handler);
 
@@ -1029,6 +1226,8 @@ int espnow_uart_init(enum app_ble_role role, const char *device_name, ble_uart_r
 				 : 1U;
 
 	rate_mode = cfg.enow_rate;
+	power_mode = cfg.enow_power;
+	apply_power();
 
 	err = esp_wifi_set_protocol(WIFI_IF_STA, WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G |
 						 WIFI_PROTOCOL_11N | WIFI_PROTOCOL_LR);
@@ -1046,6 +1245,11 @@ int espnow_uart_init(enum app_ble_role role, const char *device_name, ble_uart_r
 		return -EIO;
 	}
 
+	uint32_t version = 0U;
+
+	local_big = esp_now_get_version(&version) == ESP_OK && version >= 2U;
+	LOG_INF("ESP-NOW v%u: packets up to %u B", version,
+		local_big ? ENOW_PKT_MAX : ENOW_PKT_SMALL);
 	esp_now_set_pmk((const uint8_t *)"WUART_ESPNOW_PMK");
 	add_or_update_peer(bcast_mac, NULL, false);
 	esp_wifi_get_mac(WIFI_IF_STA, own_mac);
@@ -1120,7 +1324,7 @@ void espnow_uart_get_status(struct ble_uart_status *out)
 	out->rxq_drops = (uint32_t)atomic_get(&rxq_drops);
 	out->radio_sent = (uint32_t)atomic_get(&radio_sent);
 	out->radio_noack = (uint32_t)atomic_get(&radio_noack);
-	out->mtu = ENOW_PKT_MAX;
+	out->mtu = (uint16_t)enow_arq_max_raw_frame();
 	out->encrypted = peer_known && peer_encrypted;
 	out->rssi = (int8_t)peer_rssi();
 	out->rate = rates[rate_cur].name;
@@ -1187,19 +1391,16 @@ int espnow_uart_set_channel(uint8_t channel)
 	return 0;
 }
 
-int espnow_uart_set_power(uint8_t dbm)
+void espnow_uart_set_power(uint8_t dbm)
 {
-	if (dbm < 2U || dbm > 20U) {
-		return -EINVAL;
-	}
+	power_mode = dbm;
+	atomic_set(&power_boost, 0);
+	post_cmd(CMD_POWER);
+}
 
-	esp_err_t err = esp_wifi_set_max_tx_power((int8_t)(dbm * 4U));
-
-	if (err != ESP_OK) {
-		LOG_ERR("esp_wifi_set_max_tx_power(%u dBm) failed: %d", dbm, err);
-		return -EIO;
-	}
-	return 0;
+int espnow_uart_get_peer_rssi(void)
+{
+	return loss_out != 0U ? power_dbm - (int)loss_out : 0;
 }
 
 uint8_t espnow_uart_get_power_qdbm(void)

@@ -49,7 +49,9 @@ static int cmd_wuart_status(const struct shell *sh, size_t argc, char **argv)
 		shell_print(sh, "rssi=%d", ble.rssi);
 		uint8_t qdbm = espnow_uart_get_power_qdbm();
 
-		shell_print(sh, "power=%u.%02u", qdbm / 4U, (qdbm % 4U) * 25U);
+		shell_print(sh, "power=%s (now %u.%02u)", cfg.enow_power == 0U ? "auto" : "fixed",
+			    qdbm / 4U, (qdbm % 4U) * 25U);
+		shell_print(sh, "peer_rssi=%d", espnow_uart_get_peer_rssi());
 	}
 	shell_print(sh, "role=%s", cfg.role == APP_BLE_ROLE_CENTRAL ? "Central" : "Peripheral");
 	shell_print(sh, "baud=%u", cfg.uart_baudrate);
@@ -58,8 +60,9 @@ static int cmd_wuart_status(const struct shell *sh, size_t argc, char **argv)
 		    ble.ready ? "Ready" : (ble.connected ? "Connected" : "Idle"));
 	shell_print(sh, "mtu=%u", ble.mtu);
 	shell_print(sh, "pkt_size=%u", ble.pkt_size);
-	shell_print(sh, "pkt_tier=%u (0:%uB 1:180B 2:128B 3:64B)",
-		    ble.pkt_tier, cfg.transport == APP_TRANSPORT_ESPNOW ? 238U : 232U);
+	shell_print(sh, "pkt_tier=%u (%s)", ble.pkt_tier,
+		    cfg.transport == APP_TRANSPORT_ESPNOW ? "0:1459B 1:700B 2:238B 3:128B"
+							  : "0:232B 1:180B 2:128B 3:64B");
 	shell_print(sh, "fec_tier=%u (N=%u, 0=OFF)", ble.fec_tier, ble.fec_n);
 	shell_print(sh, "tx_win=%u",
 		    cfg.transport == APP_TRANSPORT_ESPNOW ? espnow_uart_get_tx_win()
@@ -277,30 +280,30 @@ static int cmd_wuart_power(const struct shell *sh, size_t argc, char **argv)
 {
 	ARG_UNUSED(argc);
 	struct app_config_data cfg;
-	char *end;
-	unsigned long dbm = strtoul(argv[1], &end, 10);
+	unsigned long dbm = 0UL; /* auto */
 
-	if (end == argv[1] || *end != '\0' || dbm < 2UL || dbm > 20UL) {
-		shell_error(sh, "Usage: wuart power <2..20> (dBm)");
-		return -EINVAL;
+	if (strcmp(argv[1], "auto") != 0) {
+		char *end;
+
+		dbm = strtoul(argv[1], &end, 10);
+		if (end == argv[1] || *end != '\0' || dbm < 2UL || dbm > 20UL) {
+			shell_error(sh, "Usage: wuart power <auto|2..20> (dBm)");
+			return -EINVAL;
+		}
 	}
+
 	app_config_get(&cfg);
-	if (cfg.transport != APP_TRANSPORT_ESPNOW) {
-		shell_error(sh, "Only in ESP-NOW mode");
-		return -ENOTSUP;
-	}
-
-	int err = espnow_uart_set_power((uint8_t)dbm);
+	cfg.enow_power = (uint8_t)dbm;
+	int err = app_config_save(&cfg);
 
 	if (err) {
-		shell_error(sh, "espnow_uart_set_power failed: %d", err);
+		shell_error(sh, "app_config_save failed: %d", err);
 		return err;
 	}
-
-	uint8_t qdbm = espnow_uart_get_power_qdbm();
-
-	shell_print(sh, "OK power=%u.%02u dBm (default again after a reboot)", qdbm / 4U,
-		    (qdbm % 4U) * 25U);
+	if (cfg.transport == APP_TRANSPORT_ESPNOW) {
+		espnow_uart_set_power(cfg.enow_power);
+	}
+	shell_print(sh, "OK power=%s", argv[1]);
 	return 0;
 }
 
@@ -652,7 +655,7 @@ SHELL_STATIC_SUBCMD_SET_CREATE(sub_wuart,
 		      cmd_wuart_loop, 2, 0),
 	SHELL_CMD_ARG(filter, NULL, "Ignore pulses on UART0 RX shorter than <0..300> ns",
 		      cmd_wuart_filter, 2, 0),
-	SHELL_CMD_ARG(power, NULL, "Limit ESP-NOW transmit power <2..20> dBm",
+	SHELL_CMD_ARG(power, NULL, "Set & save ESP-NOW transmit power <auto|2..20> dBm",
 		      cmd_wuart_power, 2, 0),
 	SHELL_CMD_ARG(tlog, NULL, "Set verbose packet logging <on|off>", cmd_wuart_tlog, 2, 0),
 	SHELL_CMD_ARG(txwin, NULL, "Set & save ARQ in-flight window (1..12)", cmd_wuart_txwin, 2, 0),

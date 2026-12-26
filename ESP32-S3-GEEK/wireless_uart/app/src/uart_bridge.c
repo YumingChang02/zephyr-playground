@@ -2,6 +2,7 @@
 #include "app_config.h"
 #include "ble_uart.h"
 #include "espnow_uart.h"
+#include "wuart_arq.h"
 
 #include <zephyr/device.h>
 #include <zephyr/drivers/uart.h>
@@ -20,7 +21,8 @@ LOG_MODULE_REGISTER(uart_bridge, LOG_LEVEL_INF);
 
 #define UART_BRIDGE_NODE DT_NODELABEL(uart0)
 #define UART_RB_SIZE CONFIG_APP_UART_RB_SIZE
-#define UART_BLE_CHUNK_MAX 240
+#define UART_FLUSH_MIN 240U /* start sending once this much has arrived, ... */
+#define UART_FLUSH_MS 10U   /* ... or, at high baud rates, this much time's worth */
 #define UART_RX_IDLE_FLUSH_MS 8
 #define UART_RX_BUSY_RETRY_MS 2
 #define UART_RX_NOLINK_RETRY_MS 5
@@ -59,6 +61,8 @@ static uint32_t tx_peak_used;
 static struct k_work_delayable rx_flush_work;
 /* Radio refused data: a retry is due, the ISR must not push it back */
 static atomic_t rx_backlogged;
+static uint32_t cur_baud;
+static volatile uint32_t flush_level = UART_FLUSH_MIN;
 static struct k_work_q uart_wq;
 K_THREAD_STACK_DEFINE(uart_wq_stack, 4096);
 
@@ -121,7 +125,7 @@ static void rx_flush_handler(struct k_work *work)
 	atomic_set(&rx_backlogged, 0);
 
 	struct app_config_data cfg;
-	uint8_t buf[UART_BLE_CHUNK_MAX];
+	static uint8_t buf[WUART_ARQ_PKT_MAX]; /* too big for the stack; uart_wq only */
 	uint32_t len;
 
 	app_config_get(&cfg);
@@ -132,6 +136,9 @@ static void rx_flush_handler(struct k_work *work)
 	if (chunk_max == 0U || chunk_max > sizeof(buf)) {
 		chunk_max = sizeof(buf);
 	}
+	/* Fill big packets when data comes fast, without delaying slow data */
+	flush_level = MAX(UART_FLUSH_MIN,
+			  MIN(chunk_max, cur_baud / 10U * UART_FLUSH_MS / MSEC_PER_SEC));
 
 	if (psram_rx_active) {
 		k_mutex_lock(&psram_rx_lock, K_FOREVER);
@@ -231,7 +238,7 @@ static void uart_isr_rx(const struct device *dev)
 	if (atomic_get(&rx_backlogged)) {
 		/* No-op while the retry is already pending */
 		k_work_schedule_for_queue(&uart_wq, &rx_flush_work, K_MSEC(UART_RX_BUSY_RETRY_MS));
-	} else if (used >= UART_BLE_CHUNK_MAX) {
+	} else if (used >= flush_level) {
 		k_work_reschedule_for_queue(&uart_wq, &rx_flush_work, K_NO_WAIT);
 	} else {
 		k_work_reschedule_for_queue(&uart_wq, &rx_flush_work,
@@ -290,6 +297,7 @@ int uart_bridge_init(uint32_t baudrate, uart_bridge_rx_cb_t rx_cb)
 		}
 	}
 
+	cur_baud = baudrate;
 	app_rx_cb = rx_cb;
 	k_work_queue_init(&uart_wq);
 	k_work_queue_start(&uart_wq, uart_wq_stack, K_THREAD_STACK_SIZEOF(uart_wq_stack),
@@ -343,6 +351,7 @@ int uart_bridge_set_baudrate(uint32_t baudrate)
 		return err;
 	}
 
+	cur_baud = baudrate;
 	/* The baud rate can change the clock divider the filter counts in */
 	apply_filter();
 	LOG_INF("UART0 baud rate updated to %u", baudrate);

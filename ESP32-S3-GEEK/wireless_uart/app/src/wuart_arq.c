@@ -41,13 +41,6 @@ struct wuart_fec_rx_slot {
 	uint8_t data[WUART_ARQ_PKT_MAX - WUART_HDR_SIZE];
 };
 
-static const uint16_t pkt_size_tiers[] = {
-	238U, /* Tier 0: Full frame payload (clamped by transport max_raw_frame) */
-	180U, /* Tier 1: Lightly reduced payload */
-	128U, /* Tier 2: Medium payload */
-	64U,  /* Tier 3: Small payload for noisy 2.4 GHz */
-};
-
 static const uint8_t fec_tiers[] = {
 	0U,  /* FEC OFF */
 	10U, /* 1 parity per 10 data packets */
@@ -62,8 +55,8 @@ static K_MUTEX_DEFINE(requeue_lock);
 static K_MUTEX_DEFINE(send_lock);
 static wuart_arq_oob_cb_t oob_cb;
 
-static struct wuart_tx_slot tx_win[WUART_TX_WIN_MAX];
-static struct wuart_fec_rx_slot fec_rx_ring[WUART_FEC_RX_SLOTS];
+static struct wuart_tx_slot tx_win[WUART_TX_WIN_MAX] WUART_PSRAM_BSS;
+static struct wuart_fec_rx_slot fec_rx_ring[WUART_FEC_RX_SLOTS] WUART_PSRAM_BSS;
 static uint8_t tx_head;
 static uint8_t tx_tail;
 static uint8_t tx_inflight;
@@ -96,9 +89,10 @@ static struct k_work_delayable ack_work;
 static struct k_work_delayable fec_flush_work;
 static struct k_work_delayable requeue_work;
 /* One spare packet: a reset racing requeue_work can save the same packet twice */
-#define WUART_REQUEUE_SIZE ((WUART_TX_WIN_MAX + 1U) * (WUART_ARQ_PKT_MAX - WUART_HDR_SIZE))
-RING_BUF_DECLARE(unacked_requeue_rb, WUART_REQUEUE_SIZE);
-static uint8_t requeue_tmp[WUART_REQUEUE_SIZE];
+#define WUART_REQUEUE_SIZE (WUART_ARQ_INFLIGHT_MAX + WUART_ARQ_PKT_MAX)
+static struct ring_buf unacked_requeue_rb;
+static uint8_t requeue_buf[WUART_REQUEUE_SIZE] WUART_PSRAM_BSS;
+static uint8_t requeue_tmp[WUART_REQUEUE_SIZE] WUART_PSRAM_BSS;
 
 static void arq_schedule(struct k_work_delayable *dwork, k_timeout_t delay)
 {
@@ -214,7 +208,8 @@ static bool fec_prepare_pkt_locked(uint8_t *fec_pkt, size_t *fec_pkt_len,
 		return false;
 	}
 
-	uint8_t fec_payload[WUART_FEC_META_SIZE + (WUART_ARQ_PKT_MAX - WUART_HDR_SIZE)];
+	/* Packet buffers are static: too big for the stacks. arq_lock guards this one */
+	static uint8_t fec_payload[WUART_FEC_META_SIZE + (WUART_ARQ_PKT_MAX - WUART_HDR_SIZE)];
 	uint8_t ftype = WUART_PKT_FEC;
 
 	fec_payload[0] = fec_tx_cnt;
@@ -263,7 +258,7 @@ static void fec_flush_work_handler(struct k_work *work)
 {
 	ARG_UNUSED(work);
 
-	uint8_t fec_pkt[WUART_ARQ_PKT_MAX];
+	static uint8_t fec_pkt[WUART_ARQ_PKT_MAX]; /* work queue only */
 	size_t fec_pkt_len = 0;
 	bool fec_piggy = false;
 	uint16_t fec_piggy_ack = 0;
@@ -287,7 +282,7 @@ static void retx_work_handler(struct k_work *work)
 {
 	ARG_UNUSED(work);
 
-	uint8_t copy_buf[WUART_ARQ_PKT_MAX];
+	static uint8_t copy_buf[WUART_ARQ_PKT_MAX]; /* work queue only */
 	uint16_t copy_len = 0;
 	uint16_t copy_seq = 0;
 	bool has_pending = false;
@@ -374,9 +369,25 @@ static void retx_work_handler(struct k_work *work)
 	}
 }
 
+/* Is there room for len more un-ACKed bytes? One packet always fits. Needs arq_lock */
+static bool inflight_has_room(size_t len)
+{
+	size_t sum = len;
+
+	if (arq_ops.max_inflight == 0U || tx_inflight == 0U) {
+		return true;
+	}
+	for (uint8_t i = 0; i < WUART_TX_WIN_MAX; i++) {
+		if (tx_win[i].active) {
+			sum += tx_win[i].len - WUART_HDR_SIZE;
+		}
+	}
+	return sum <= arq_ops.max_inflight;
+}
+
 static int arq_send_one_locked(const uint8_t *data, size_t len, bool oob)
 {
-	uint8_t pkt[WUART_ARQ_PKT_MAX];
+	static uint8_t pkt[WUART_ARQ_PKT_MAX]; /* guarded by send_lock */
 	size_t pkt_len;
 	uint16_t seq;
 	int err;
@@ -389,7 +400,8 @@ static int arq_send_one_locked(const uint8_t *data, size_t len, bool oob)
 	}
 
 	k_mutex_lock(&arq_lock, K_FOREVER);
-	if (tx_inflight >= tx_win_limit || tx_win[tx_tail].active) {
+	if (tx_inflight >= tx_win_limit || tx_win[tx_tail].active ||
+	    !inflight_has_room(len)) {
 		k_mutex_unlock(&arq_lock);
 		return -EAGAIN;
 	}
@@ -429,7 +441,7 @@ static int arq_send_one_locked(const uint8_t *data, size_t len, bool oob)
 
 	bool send_fec = false;
 	bool schedule_fec_flush = false;
-	uint8_t fec_pkt[WUART_ARQ_PKT_MAX];
+	static uint8_t fec_pkt[WUART_ARQ_PKT_MAX]; /* guarded by send_lock */
 	size_t fec_pkt_len = 0;
 	bool fec_piggy = false;
 	uint16_t fec_piggy_ack = 0;
@@ -514,7 +526,7 @@ static void requeue_work_handler(struct k_work *work)
 {
 	ARG_UNUSED(work);
 
-	uint8_t tmp[WUART_ARQ_PKT_MAX - WUART_HDR_SIZE];
+	static uint8_t tmp[WUART_ARQ_PKT_MAX - WUART_HDR_SIZE]; /* work queue only */
 
 	while (link_is_ready()) {
 		size_t max_chunk = wuart_arq_max_payload();
@@ -556,6 +568,9 @@ void wuart_arq_init(const struct wuart_arq_ops *ops)
 	if (ops) {
 		arq_ops = *ops;
 	}
+	memset(tx_win, 0, sizeof(tx_win));
+	memset(fec_rx_ring, 0, sizeof(fec_rx_ring));
+	ring_buf_init(&unacked_requeue_rb, sizeof(requeue_buf), requeue_buf);
 	k_work_init_delayable(&retx_work, retx_work_handler);
 	k_work_init_delayable(&ack_work, ack_work_handler);
 	k_work_init_delayable(&fec_flush_work, fec_flush_work_handler);
@@ -797,7 +812,7 @@ void wuart_arq_on_rx_frame(const uint8_t *raw, size_t raw_len)
 		return;
 	}
 
-	uint8_t deliv_buf[WUART_ARQ_PKT_MAX - WUART_HDR_SIZE];
+	static uint8_t deliv_buf[WUART_ARQ_PKT_MAX - WUART_HDR_SIZE]; /* one receive thread */
 	bool send_ack_now = false;
 	bool schedule_ack = false;
 	uint16_t ack_seq = 0;
@@ -923,8 +938,7 @@ size_t wuart_arq_max_payload(void)
 
 	size_t hdr_reserve = WUART_HDR_SIZE + WUART_FEC_META_SIZE;
 	size_t frame_max = (max_frame > hdr_reserve) ? (max_frame - hdr_reserve) : 1U;
-	uint8_t tier = (pkt_tier < ARRAY_SIZE(pkt_size_tiers)) ? pkt_tier : 0U;
-	size_t tier_cap = pkt_size_tiers[tier];
+	size_t tier_cap = arq_ops.pkt_sizes ? arq_ops.pkt_sizes[pkt_tier] : frame_max;
 
 	return (frame_max < tier_cap) ? frame_max : tier_cap;
 }
@@ -1028,7 +1042,13 @@ void wuart_arq_adapt_step(uint8_t fast_loss_pct, uint8_t slow_loss_pct)
 			rate_changed = true;
 			next_fec = 1U;
 		} else if (cur_pkt < arq_ops.max_pkt_tier) {
-			next_pkt = cur_pkt + 1U;
+			size_t cur_size = wuart_arq_max_payload();
+
+			/* Skip tiers that the link's own limit makes no smaller */
+			do {
+				next_pkt++;
+			} while (next_pkt < arq_ops.max_pkt_tier &&
+				 arq_ops.pkt_sizes[next_pkt] >= cur_size);
 			next_fec = 1U;
 		}
 	} else if (slow_loss_pct <= lo) {
@@ -1074,7 +1094,7 @@ void wuart_arq_adapt_step(uint8_t fast_loss_pct, uint8_t slow_loss_pct)
 		LOG_INF("%s pkt size %s -> tier %u (%u B, loss=%u%%)",
 			arq_ops.tag ? arq_ops.tag : "WUART",
 			next_pkt > cur_pkt ? "decreased" : "increased",
-			next_pkt, pkt_size_tiers[next_pkt], trigger_loss);
+			next_pkt, arq_ops.pkt_sizes[next_pkt], trigger_loss);
 	}
 }
 

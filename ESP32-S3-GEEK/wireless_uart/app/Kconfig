@@ -23,11 +23,11 @@ config APP_UART_RB_SIZE
 
 config APP_UART_PSRAM_RB_SIZE
 	int "Hardware UART0 PSRAM RX queue size (bytes)"
-	default 1835008
+	default 1703936
 	help
 	  Size in bytes of the PSRAM RX ring buffer when CONFIG_ESP_SPIRAM=y.
-	  The default (1792 KiB) plus CONFIG_ESP_SPIRAM_HEAP_SIZE (256 KiB, used
-	  by the Wi-Fi driver) fills the 2 MiB PSRAM; exceeding it fails at link.
+	  The default (1664 KiB) plus CONFIG_ESP_SPIRAM_HEAP_SIZE (256 KiB, used
+	  by the Wi-Fi driver) and the radio packet buffers (about 120 KiB) nearly fills the 2 MiB PSRAM; exceeding it fails at link.
 
 config APP_OTA
 	bool "Firmware update over the radio link"
