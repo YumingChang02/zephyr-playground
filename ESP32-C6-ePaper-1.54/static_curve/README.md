@@ -7,9 +7,10 @@ A battery-optimized Zephyr RTOS application for the **Waveshare ESP32-C6-ePaper-
 ## 1. Features
 
 - **Ultra-low Battery Consumption**:
-  - The board stays in **ESP32-C6 Deep Sleep** mode by default.
-  - Pressing the **PWR button** (`GPIO 2`) instantly wakes up the system via external interrupt (`ESP_EXT1_WAKEUP_ANY_LOW`).
-  - After displaying the QR code, the E-Paper display is commanded into deep sleep (`0x10, 0x01`), the display power rail is shut off via `TCA9554 EXIO0`, and the ESP32-C6 re-enters deep sleep (`sys_poweroff()`).
+  - On battery, the board is **fully powered off** between uses: releasing the battery latch (`TCA9554 EXIO5`) cuts all power, and pressing the **PWR button** is a cold start.
+  - On USB, it enters **ESP32-C6 Deep Sleep** instead, and the PWR button (`GPIO 2`) wakes it (`ESP_EXT1_WAKEUP_ANY_LOW`).
+  - The audio rail is kept off, and the E-Paper is only powered while a QR code is drawn, after Wi-Fi has stopped.
+  - Powers off after 60 s with no phone connected, or 180 s after a connected phone's last page request. An OTA upload in progress keeps it awake.
   - E-Paper displays are bistable; the rendered QR code remains visibly frozen on screen with zero battery draw.
 - **Standalone Wi-Fi SoftAP & Captive Web Interface**:
   - Hosts a Wi-Fi Access Point: **`ESP32-ePaper-QR`** (Open, Channel 1, `192.168.4.1`).
@@ -34,6 +35,8 @@ A battery-optimized Zephyr RTOS application for the **Waveshare ESP32-C6-ePaper-
 | **I2C SCL** | `GPIO 8` | Shared I2C0 Bus Clock |
 | **TCA9554 Expander** | `I2C 0x20` | Controls power gating for onboard peripherals |
 | **EPD Power Gate** | `TCA9554 EXIO0` | E-Paper power switch (1 = Powered, 0 = Power Off) |
+| **Audio Power Gate** | `TCA9554 EXIO1` | Audio power switch, on by default via pull-up; driven to 0 |
+| **Battery Latch** | `TCA9554 EXIO5` | Keeps battery power on (1 = On, 0 = Board Off) |
 | **EPD SPI MOSI** | `GPIO 5` | SPI2 MOSI Data Out |
 | **EPD SPI SCK** | `GPIO 6` | SPI2 Clock |
 | **EPD SPI CS** | `GPIO 7` | E-Paper SPI Chip Select |

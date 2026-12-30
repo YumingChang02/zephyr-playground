@@ -22,7 +22,13 @@ static const struct device *tca_dev = DEVICE_DT_GET(DT_NODELABEL(tca9554));
 static const struct device *tca_dev = NULL;
 #endif
 
+/* TCA9554 outputs */
+#define EXIO_EPD_PWR   0
+#define EXIO_AUDIO_PWR 1
+#define EXIO_BAT_CTRL  5
+
 static struct spi_config spi_cfg;
+static bool epd_ready;
 
 /* Framebuffer: 200 x 200 bits = 5000 bytes. 1 = White, 0 = Black */
 static uint8_t epd_buffer[EPD_BUFFER_SIZE];
@@ -88,6 +94,27 @@ static void epd_reset(void)
 	epd_wait_busy();
 }
 
+int board_power_init(void)
+{
+	if (!tca_dev || !device_is_ready(tca_dev)) {
+		return -ENODEV;
+	}
+
+	/* Latch battery power first: until then the board only runs while PWR is held */
+	int ret = gpio_pin_configure(tca_dev, EXIO_BAT_CTRL, GPIO_OUTPUT_HIGH);
+
+	/* Pull-ups on the board enable both of these rails unless they are driven low */
+	int err = gpio_pin_configure(tca_dev, EXIO_AUDIO_PWR, GPIO_OUTPUT_LOW);
+	if (ret == 0) {
+		ret = err;
+	}
+	err = gpio_pin_configure(tca_dev, EXIO_EPD_PWR, GPIO_OUTPUT_LOW);
+	if (ret == 0) {
+		ret = err;
+	}
+	return ret;
+}
+
 int epd_init(void)
 {
 	if (!device_is_ready(gpio0_dev) || !device_is_ready(spi2_dev)) {
@@ -95,13 +122,13 @@ int epd_init(void)
 		return -ENODEV;
 	}
 
-	/* Turn on EPD power rail via TCA9554 EXIO0 and latch battery power via EXIO5 */
+	/* Turn on EPD power rail */
 	if (tca_dev && device_is_ready(tca_dev)) {
-		gpio_pin_configure(tca_dev, 0, GPIO_OUTPUT_ACTIVE);
-		gpio_pin_set_raw(tca_dev, 0, 1); /* EXIO0: EPD Power ON */
-
-		gpio_pin_configure(tca_dev, 5, GPIO_OUTPUT_ACTIVE);
-		gpio_pin_set_raw(tca_dev, 5, 1); /* EXIO5: BAT_CTRL Latch ON */
+		int ret = gpio_pin_configure(tca_dev, EXIO_EPD_PWR, GPIO_OUTPUT_HIGH);
+		if (ret < 0) {
+			LOG_ERR("Failed to power EPD: %d", ret);
+			return ret;
+		}
 		k_msleep(50);
 	}
 
@@ -156,6 +183,7 @@ int epd_init(void)
 	epd_wait_busy();
 
 	epd_clear_white();
+	epd_ready = true;
 	return 0;
 }
 
@@ -211,6 +239,11 @@ void epd_display_frame(void)
 
 void epd_deep_sleep(void)
 {
+	if (!epd_ready) {
+		return; /* Never powered up this session */
+	}
+	epd_ready = false;
+
 	epd_send_cmd(0x10); // Deep Sleep mode
 	epd_send_data_byte(0x01); // Enter deep sleep
 	k_msleep(100);
@@ -219,7 +252,7 @@ void epd_deep_sleep(void)
 void epd_power_off(void)
 {
 	if (tca_dev && device_is_ready(tca_dev)) {
-		gpio_pin_set_raw(tca_dev, 0, 0); // EXIO0 Low
+		gpio_pin_set_raw(tca_dev, EXIO_EPD_PWR, 0);
 	}
 
 	/* Disconnect EPD and SPI2 GPIOs to prevent back-powering leakage */
@@ -243,6 +276,6 @@ void epd_power_off(void)
 void epd_battery_power_off(void)
 {
 	if (tca_dev && device_is_ready(tca_dev)) {
-		gpio_pin_set_raw(tca_dev, 5, 0); /* EXIO5: Release BAT_CTRL latch */
+		gpio_pin_set_raw(tca_dev, EXIO_BAT_CTRL, 0); /* Release battery latch */
 	}
 }

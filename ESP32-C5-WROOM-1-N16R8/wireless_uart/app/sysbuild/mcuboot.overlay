@@ -1,0 +1,17 @@
+#include "../flash.dtsi"
+
+/ {
+	chosen {
+		zephyr,code-partition = &boot_partition;
+		/* UART0's TX pin is the target's data line on this board */
+		zephyr,console = &usb_serial;
+	};
+};
+
+&usb_serial {
+	status = "okay";
+};
+
+&uart0 {
+	status = "disabled";
+};

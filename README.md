@@ -41,7 +41,7 @@ This repository is a unified Zephyr workspace and Python environment located at 
 │   │       └── main.c
 │   └── build/                      <-- Build output artifacts
 │
-├── ESP32-C5-WROOM-1-N8R8/          <-- ESP32-C5-WROOM-1-N8R8 module / DevKitC-1 (RISC-V)
+├── ESP32-C5-WROOM-1-N16R8/         <-- Custom wireless UART board, PCB1_1 (RISC-V)
 │   └── wireless_uart/              <-- BLE / ESP-NOW UART bridge (port of ESP32-S3-GEEK)
 │       ├── app/
 │       └── build/                  <-- Build output artifacts
@@ -257,9 +257,9 @@ Two boards replace a serial cable: bytes sent into one board's UART come out of 
 | Board | Bridged UART | Pair button | Update over the radio | Details |
 |---|---|---|---|---|
 | **ESP32-S3-GEEK** | TX `GPIO 43`, RX `GPIO 44` | BOOT (`GPIO 0`) | Yes | [README](ESP32-S3-GEEK/wireless_uart/README.md) |
-| **ESP32-C5-WROOM-1-N8R8** | TX `GPIO 24`, RX `GPIO 23` | BOOT (`GPIO 28`) | Not yet | [README](ESP32-C5-WROOM-1-N8R8/wireless_uart/README.md) |
+| **ESP32-C5-WROOM-1-N16R8** (custom board) | H1 connector; [turn on its power first](ESP32-C5-WROOM-1-N16R8/wireless_uart/README.md#h1-power) | BOOT (`GPIO 28`) | Yes | [README](ESP32-C5-WROOM-1-N16R8/wireless_uart/README.md) |
 
-Connect TX to the other device's RX, RX to its TX, and the grounds together. The pins are 3.3 V only. Run the same firmware version on both boards.
+Connect TX to the other device's RX, RX to its TX, and the grounds together. The S3 pins are 3.3 V only. Run the same firmware version on both boards.
 
 ### Set up a pair
 
@@ -289,8 +289,8 @@ Run `wuart mode` last: it restarts the board, which also applies the new role. A
 | `wuart status` | Show the link and current settings |
 | `wuart sec on` | Require a PIN when pairing |
 | `wuart ch <1..13>` | ESP-NOW channel, the same on both boards |
-| `wuart rate <auto\|2m\|1m\|lr>` | ESP-NOW speed; `lr` is slow but reaches furthest (S3 only) |
-| `wuart ota push` | Copy this board's firmware to the other one (S3 only; read [the steps](ESP32-S3-GEEK/wireless_uart/README.md#update-the-other-board-over-the-radio) first) |
+| `wuart rate <auto\|2m\|1m\|lr>` | ESP-NOW speed; `lr` is slow but reaches furthest |
+| `wuart ota push` | Copy this board's firmware to the other one (same board type only; read [the steps](ESP32-S3-GEEK/wireless_uart/README.md#update-the-other-board-over-the-radio) first) |
 | `wuart unpair` | Forget the paired board |
 
 ### Test the link

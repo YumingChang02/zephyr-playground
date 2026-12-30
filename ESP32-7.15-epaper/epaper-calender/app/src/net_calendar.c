@@ -8,6 +8,7 @@
 #include <zephyr/net/socket.h>
 #include <zephyr/net/tls_credentials.h>
 #include <zephyr/net/http/client.h>
+#include <esp_wifi.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -92,58 +93,20 @@ static void sort_day_events(cal_day_t *day)
 	}
 }
 
-void cal_load_sample_data(cal_schedule_t *sched, const struct tm *now_tm)
+/* Clear sched, set its 14 days from now_tm and return today's local midnight */
+static time_t init_window(cal_schedule_t *sched, const struct tm *now_tm)
 {
+	struct tm mid = *now_tm;
+
+	mid.tm_hour = 0;
+	mid.tm_min = 0;
+	mid.tm_sec = 0;
+	time_t local_midnight = mktime(&mid);
+
 	memset(sched, 0, sizeof(*sched));
-	sched->synced_from_net = false;
 	sched->now_tm = *now_tm;
-
-	struct tm tmp = *now_tm;
-	time_t base_epoch = mktime(&tmp);
-	if (base_epoch <= 0) {
-		memset(&sched->now_tm, 0, sizeof(sched->now_tm));
-		sched->now_tm.tm_year = 2026 - 1900;
-		sched->now_tm.tm_mon = 11;
-		sched->now_tm.tm_mday = 7;
-		sched->now_tm.tm_hour = 15;
-		sched->now_tm.tm_min = 30;
-		sched->now_tm.tm_wday = 1;
-		base_epoch = 1796657400;
-	}
-	fill_day_headers(sched, base_epoch);
-
-	/* Days 0..6 (24h timeline panel) */
-	add_event(&sched->days[0], 540, 600, CAL_SRC_EXCHANGE, false, "Standup");
-	add_event(&sched->days[0], 630, 720, CAL_SRC_EXCHANGE, false, "FW Design Review");
-	add_event(&sched->days[0], 840, 930, CAL_SRC_GOOGLE, false, "Dentist Appt");
-	add_event(&sched->days[0], 1020, 1080, CAL_SRC_EXCHANGE, false, "1:1 Sync");
-
-	add_event(&sched->days[1], 570, 660, CAL_SRC_EXCHANGE, false, "Sprint Plan");
-	add_event(&sched->days[1], 750, 810, CAL_SRC_GOOGLE, false, "Lunch w/ Alex");
-	add_event(&sched->days[1], 1110, 1200, CAL_SRC_GOOGLE, false, "Gym");
-
-	add_event(&sched->days[2], 600, 720, CAL_SRC_EXCHANGE, false, "Arch Sync");
-	add_event(&sched->days[2], 900, 990, CAL_SRC_EXCHANGE, false, "Vendor Call");
-
-	add_event(&sched->days[3], 540, 600, CAL_SRC_EXCHANGE, false, "Release Triage");
-	add_event(&sched->days[3], 840, 900, CAL_SRC_GOOGLE, false, "Car Service");
-	add_event(&sched->days[3], 1080, 1170, CAL_SRC_EXCHANGE, false, "Demo Prep");
-
-	add_event(&sched->days[4], 600, 690, CAL_SRC_EXCHANGE, false, "All-Hands");
-	add_event(&sched->days[4], 960, 1050, CAL_SRC_GOOGLE, false, "School Pickup");
-
-	add_event(&sched->days[5], 600, 780, CAL_SRC_GOOGLE, false, "Hiking Trip");
-	add_event(&sched->days[6], 900, 1080, CAL_SRC_GOOGLE, false, "Family Dinner");
-
-	/* Days 7..13 (Next Week panel, no time scale) */
-	add_event(&sched->days[7], 540, 600, CAL_SRC_EXCHANGE, false, "Q4 Planning");
-	add_event(&sched->days[7], 840, 900, CAL_SRC_GOOGLE, false, "Vet Visit");
-	add_event(&sched->days[8], 600, 660, CAL_SRC_EXCHANGE, false, "Board Sync");
-	add_event(&sched->days[9], 660, 720, CAL_SRC_EXCHANGE, false, "Security Audit");
-	add_event(&sched->days[10], 780, 840, CAL_SRC_GOOGLE, false, "Flight Check-in");
-	add_event(&sched->days[11], 0, 1440, CAL_SRC_EXCHANGE, true, "Company Offsite");
-	add_event(&sched->days[12], 600, 720, CAL_SRC_GOOGLE, false, "Weekend Market");
-	add_event(&sched->days[13], 900, 1020, CAL_SRC_GOOGLE, false, "Meal Prep");
+	fill_day_headers(sched, local_midnight);
+	return local_midnight;
 }
 
 #if IS_ENABLED(CONFIG_APP_ENABLE_NETWORK)
@@ -212,24 +175,11 @@ static int connect_wifi(void)
 	if (k_sem_take(&wifi_connected_sem, K_SECONDS(15)) != 0 ||
 	    k_sem_take(&ipv4_ready_sem, K_SECONDS(15)) != 0) {
 		LOG_ERR("Wi-Fi / DHCP timeout");
-		net_mgmt(NET_REQUEST_WIFI_DISCONNECT, iface, NULL, 0);
-		net_if_down(iface);
 		return -ETIMEDOUT;
 	}
 
 	LOG_INF("Wi-Fi connected and IPv4 ready");
 	return 0;
-}
-
-static void disconnect_wifi(void)
-{
-	struct net_if *iface = net_if_get_default();
-	if (!iface) {
-		return;
-	}
-	net_mgmt(NET_REQUEST_WIFI_DISCONNECT, iface, NULL, 0);
-	net_if_down(iface);
-	LOG_INF("Wi-Fi disconnected to save power");
 }
 
 static int sync_sntp_time(struct tm *out_tm)
@@ -582,19 +532,31 @@ static void place_event_in_window(cal_schedule_t *sched, time_t local_midnight,
 	if (ev_start < local_midnight) {
 		ev_start = local_midnight;
 	}
-	int day_idx = (int)((ev_start - local_midnight) / 86400);
-	if (day_idx < 0 || day_idx >= CAL_TOTAL_DAYS) {
-		return;
+	if (ev_end <= ev_start) {
+		ev_end = ev_start + (all_day ? 86400 : 1800);
 	}
-	uint16_t s_min = (uint16_t)(((ev_start - local_midnight) % 86400) / 60);
-	uint16_t e_min = all_day ? 1440 : (uint16_t)(((ev_end - local_midnight) % 86400) / 60);
-	if (!all_day && ev_end > local_midnight + (day_idx + 1) * 86400) {
-		e_min = 1440;
+
+	/* Add the event to every day it covers */
+	int first_day = (int)((ev_start - local_midnight) / 86400);
+	for (int d = first_day; d < CAL_TOTAL_DAYS; d++) {
+		time_t day_start = local_midnight + (time_t)d * 86400;
+		if (ev_end <= day_start) {
+			break;
+		}
+		uint16_t s_min = (ev_start > day_start) ? (uint16_t)((ev_start - day_start) / 60) : 0;
+		uint16_t e_min = (ev_end < day_start + 86400) ?
+				 (uint16_t)((ev_end - day_start) / 60) : 1440;
+
+		/* A late night that ends before the timeline starts is not another day */
+		if (d > first_day && e_min <= CAL_TIMELINE_START_MIN) {
+			break;
+		}
+		if (e_min <= s_min) {
+			e_min = MIN(s_min + 30, 1440);
+		}
+		bool full_day = all_day || (s_min == 0 && e_min == 1440);
+		add_event(&sched->days[d], s_min, e_min, src, full_day, summary);
 	}
-	if (e_min <= s_min) {
-		e_min = MIN(s_min + 30, 1440);
-	}
-	add_event(&sched->days[day_idx], s_min, e_min, src, all_day, summary);
 }
 
 static void parse_ics_into_schedule(char *buf, size_t len, cal_schedule_t *sched,
@@ -692,81 +654,92 @@ static void parse_ics_into_schedule(char *buf, size_t len, cal_schedule_t *sched
 
 #endif /* CONFIG_APP_ENABLE_NETWORK */
 
-int cal_sync_network(cal_schedule_t *sched)
+void cal_wifi_off(void)
 {
-	struct tm now_tm = {
-		.tm_year = 2026 - 1900,
-		.tm_mon = 11,
-		.tm_mday = 7,
-		.tm_hour = 15,
-		.tm_min = 30,
-		.tm_wday = 1,
-	};
-
 #if IS_ENABLED(CONFIG_APP_ENABLE_NETWORK)
-	if (connect_wifi() == 0) {
-		bool time_ok = (sync_sntp_time(&now_tm) == 0);
+	struct net_if *iface = net_if_get_default();
 
-		bool has_g = strlen(CONFIG_APP_GOOGLE_ICS_URL) > 0;
-		bool has_e = strlen(CONFIG_APP_EXCHANGE_ICS_URL) > 0;
-		if (!has_g && !has_e) {
-			disconnect_wifi();
-			cal_load_sample_data(sched, &now_tm);
-			LOG_WRN("No ICS URLs configured; showing sample schedule");
-			return 0;
-		}
+	if (iface) {
+		net_mgmt(NET_REQUEST_WIFI_DISCONNECT, iface, NULL, 0);
+	}
 
-		size_t g_len = 0, e_len = 0;
-		struct tm http_tm = now_tm;
-		bool got_g = has_g && (fetch_url(CONFIG_APP_GOOGLE_ICS_URL, ics_buf,
-						 ICS_BUF_CAP, &g_len, time_ok ? NULL : &http_tm) == 0);
-		if (!time_ok && got_g) {
-			now_tm = http_tm;
-			time_ok = true;
-		}
+	/* Disconnecting (or net_if_down) leaves the radio running on ESP32 */
+	esp_err_t err = esp_wifi_stop();
 
-		cal_load_sample_data(sched, &now_tm);
-		struct tm loc_mid = now_tm;
-		loc_mid.tm_hour = 0;
-		loc_mid.tm_min = 0;
-		loc_mid.tm_sec = 0;
-		time_t local_midnight = mktime(&loc_mid);
-
-		for (int d = 0; d < CAL_TOTAL_DAYS; d++) {
-			sched->days[d].event_count = 0;
-			memset(sched->days[d].events, 0, sizeof(sched->days[d].events));
-		}
-
-		bool any_ok = false;
-		if (got_g) {
-			parse_ics_into_schedule(ics_buf, g_len, sched, local_midnight, CAL_SRC_GOOGLE);
-			any_ok = true;
-		}
-		if (has_e && fetch_url(CONFIG_APP_EXCHANGE_ICS_URL, ics_buf,
-				       ICS_BUF_CAP, &e_len, time_ok ? NULL : &http_tm) == 0) {
-			if (!time_ok) {
-				now_tm = http_tm;
-				cal_load_sample_data(sched, &now_tm);
-			}
-			parse_ics_into_schedule(ics_buf, e_len, sched, local_midnight, CAL_SRC_EXCHANGE);
-			any_ok = true;
-		}
-
-		if (any_ok) {
-			disconnect_wifi();
-			for (int d = 0; d < CAL_TOTAL_DAYS; d++) {
-				sort_day_events(&sched->days[d]);
-			}
-			sched->synced_from_net = true;
-			return 0;
-		}
-
-		disconnect_wifi();
-		cal_load_sample_data(sched, &now_tm);
-		return -EIO;
+	if (err != ESP_OK) {
+		LOG_ERR("Failed to stop Wi-Fi radio (%d)", err);
+	} else {
+		LOG_INF("Wi-Fi radio off");
 	}
 #endif
+}
 
-	cal_load_sample_data(sched, &now_tm);
-	return -ENOTCONN;
+int cal_sync_network(cal_schedule_t *sched)
+{
+#if IS_ENABLED(CONFIG_APP_ENABLE_NETWORK)
+	bool has_g = strlen(CONFIG_APP_GOOGLE_ICS_URL) > 0;
+	bool has_e = strlen(CONFIG_APP_EXCHANGE_ICS_URL) > 0;
+
+	if (!has_g && !has_e) {
+		LOG_ERR("No ICS URLs configured");
+		cal_wifi_off();
+		return -EINVAL;
+	}
+
+	int ret = connect_wifi();
+	if (ret != 0) {
+		cal_wifi_off();
+		return ret;
+	}
+
+	struct tm now_tm = {0};
+	bool time_ok = (sync_sntp_time(&now_tm) == 0);
+	time_t local_midnight = 0;
+	bool any_ok = false;
+
+	if (time_ok) {
+		local_midnight = init_window(sched, &now_tm);
+	}
+
+	const struct {
+		const char *url;
+		cal_source_t src;
+	} feeds[] = {
+		{ CONFIG_APP_GOOGLE_ICS_URL, CAL_SRC_GOOGLE },
+		{ CONFIG_APP_EXCHANGE_ICS_URL, CAL_SRC_EXCHANGE },
+	};
+
+	for (size_t i = 0; i < ARRAY_SIZE(feeds); i++) {
+		size_t len = 0;
+
+		if (strlen(feeds[i].url) == 0 ||
+		    fetch_url(feeds[i].url, ics_buf, ICS_BUF_CAP, &len,
+			      time_ok ? NULL : &now_tm) != 0) {
+			continue;
+		}
+		if (!time_ok) {
+			/* SNTP failed: use the HTTP Date header, if there was one */
+			if (now_tm.tm_year == 0) {
+				LOG_ERR("Current time unknown; ignoring calendar");
+				continue;
+			}
+			time_ok = true;
+			local_midnight = init_window(sched, &now_tm);
+		}
+		parse_ics_into_schedule(ics_buf, len, sched, local_midnight, feeds[i].src);
+		any_ok = true;
+	}
+
+	cal_wifi_off();
+	if (!any_ok) {
+		return -EIO;
+	}
+	for (int d = 0; d < CAL_TOTAL_DAYS; d++) {
+		sort_day_events(&sched->days[d]);
+	}
+	return 0;
+#else
+	ARG_UNUSED(sched);
+	return -ENOTSUP;
+#endif
 }

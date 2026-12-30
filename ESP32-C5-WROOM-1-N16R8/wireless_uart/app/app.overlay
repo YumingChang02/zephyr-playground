@@ -1,0 +1,124 @@
+/*
+ * Custom wireless UART board (PCB1_1) with an ESP32-C5-WROOM-1-N16R8: 16 MB
+ * flash, 8 MB PSRAM. Pin map: ../wireless-uart-firmware-guide.md, section 2.
+ * Partitions and flash size are in flash.dtsi, shared with the bootloader.
+ */
+#include "flash.dtsi"
+
+/ {
+	chosen {
+		/* Logs and shell on native USB (GPIO13/14); UART1 carries bridged data only */
+		zephyr,console = &usb_serial;
+		zephyr,shell-uart = &usb_serial;
+	};
+
+	aliases {
+		wuart-uart = &uart1; /* H1: TX = GPIO11, RX = GPIO12, RTS = GPIO1, CTS = GPIO23 */
+		sw-left = &sw_left_node;
+		sw-right = &sw_right_node;
+		sw-push = &sw_push_node;
+	};
+
+	/* The board has its own pull-ups; if the wheel feels reversed, swap 24 and 25 */
+	nav_keys {
+		compatible = "gpio-keys";
+		sw_left_node: sw_left {
+			gpios = <&gpio0 24 (GPIO_PULL_UP | GPIO_ACTIVE_LOW)>;
+			label = "Wheel Left";
+		};
+		sw_right_node: sw_right {
+			gpios = <&gpio0 25 (GPIO_PULL_UP | GPIO_ACTIVE_LOW)>;
+			label = "Wheel Right";
+		};
+		sw_push_node: sw_push {
+			gpios = <&gpio0 26 (GPIO_PULL_UP | GPIO_ACTIVE_LOW)>;
+			label = "Wheel Push";
+		};
+	};
+
+	zephyr,user {
+		/* Power button, charger INT and gauge alert share one line */
+		pwr-int-gpios = <&gpio0 0 (GPIO_PULL_UP | GPIO_ACTIVE_LOW)>;
+		vcc-en-gpios = <&gpio0 7 GPIO_ACTIVE_HIGH>;
+		vcc-sel-gpios = <&gpio0 27 GPIO_ACTIVE_HIGH>; /* high = 5 V */
+		lcd-en-gpios = <&gpio0 4 GPIO_ACTIVE_HIGH>;
+		lcd-mosi-gpios = <&gpio0 5 GPIO_ACTIVE_HIGH>;
+		lcd-sclk-gpios = <&gpio0 6 GPIO_ACTIVE_HIGH>;
+		lcd-dc-gpios = <&gpio0 8 GPIO_ACTIVE_HIGH>;
+		lcd-cs-gpios = <&gpio0 9 GPIO_ACTIVE_HIGH>; /* driven as a raw level */
+		lcd-bl-gpios = <&gpio0 10 GPIO_ACTIVE_HIGH>;
+	};
+};
+
+&usb_serial {
+	status = "okay";
+};
+
+&pinctrl {
+	uart1_h1: uart1_h1 {
+		group1 {
+			pinmux = <UART1_TX_GPIO11>, <UART1_RTS_GPIO1>;
+			output-high;
+		};
+
+		/* RX floats while H1 power is off */
+		group2 {
+			pinmux = <UART1_RX_GPIO12>, <UART1_CTS_GPIO23>;
+			bias-pull-up;
+		};
+	};
+
+	i2c0_board: i2c0_board {
+		group1 {
+			pinmux = <I2C0_SDA_GPIO3>, <I2C0_SCL_GPIO2>;
+			bias-pull-up;
+			drive-open-drain;
+			output-high;
+		};
+	};
+
+	/* CS is driven by panel.c */
+	spim2_lcd: spim2_lcd {
+		group1 {
+			pinmux = <SPIM2_SCLK_GPIO6>, <SPIM2_MOSI_GPIO5>;
+			output-low;
+		};
+	};
+};
+
+&uart0 {
+	status = "disabled";
+};
+
+&uart1 {
+	status = "okay";
+	current-speed = <115200>;
+	pinctrl-0 = <&uart1_h1>;
+	pinctrl-names = "default";
+};
+
+&i2c0 {
+	status = "okay";
+	clock-frequency = <I2C_BITRATE_FAST>;
+	sda-gpios = <&gpio0 3 GPIO_OPEN_DRAIN>;
+	scl-gpios = <&gpio0 2 GPIO_OPEN_DRAIN>;
+	pinctrl-0 = <&i2c0_board>;
+	pinctrl-names = "default";
+};
+
+/* Started by panel.c after the LCD has power, or its pins would feed the dark screen */
+&spi2 {
+	status = "okay";
+	pinctrl-0 = <&spim2_lcd>;
+	pinctrl-names = "default";
+	zephyr,deferred-init;
+};
+
+/* Enabled by the DevKitC board but unused here; TWAI would also claim the USB pins */
+&twai0 {
+	status = "disabled";
+};
+
+&ieee802154 {
+	status = "disabled";
+};

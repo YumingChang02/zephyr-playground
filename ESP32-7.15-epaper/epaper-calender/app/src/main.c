@@ -14,6 +14,7 @@
 LOG_MODULE_REGISTER(main, LOG_LEVEL_INF);
 
 #define RTC_DISP_MAGIC 0xCA1E075AUL
+#define SYNC_RETRY_SEC 600U
 
 typedef struct {
 	uint32_t magic;
@@ -29,6 +30,11 @@ static rtc_disp_state_t rtc_state;
 static const struct gpio_dt_spec led_g = GPIO_DT_SPEC_GET(DT_ALIAS(led_green), gpios);
 static const struct gpio_dt_spec led_b = GPIO_DT_SPEC_GET(DT_ALIAS(led_blue), gpios);
 
+/*
+ * Covers only what the calendar draws. The next-week list (days 7..13) shows
+ * titles without times, so a time change there must not trigger a refresh.
+ * Titles are hashed in display order, so a change that reorders them still does.
+ */
 static uint32_t compute_display_crc(const cal_schedule_t *sched)
 {
 	uint32_t crc = 0;
@@ -39,21 +45,23 @@ static uint32_t compute_display_crc(const cal_schedule_t *sched)
 		crc = crc32_ieee_update(crc, &day->event_count, sizeof(day->event_count));
 		for (int e = 0; e < day->event_count; e++) {
 			const cal_event_t *ev = &day->events[e];
-			uint8_t hdr[6] = {
-				(uint8_t)(ev->start_min & 0xFF),
-				(uint8_t)(ev->start_min >> 8),
-				(uint8_t)(ev->end_min & 0xFF),
-				(uint8_t)(ev->end_min >> 8),
-				(uint8_t)ev->source,
-				(uint8_t)ev->all_day,
-			};
-			crc = crc32_ieee_update(crc, hdr, sizeof(hdr));
+			uint8_t source = (uint8_t)ev->source;
+
+			crc = crc32_ieee_update(crc, &source, sizeof(source));
+			if (d < CAL_TIMELINE_DAYS) {
+				uint8_t when[5] = {
+					(uint8_t)(ev->start_min & 0xFF),
+					(uint8_t)(ev->start_min >> 8),
+					(uint8_t)(ev->end_min & 0xFF),
+					(uint8_t)(ev->end_min >> 8),
+					(uint8_t)ev->all_day,
+				};
+				crc = crc32_ieee_update(crc, when, sizeof(when));
+			}
 			crc = crc32_ieee_update(crc, (const uint8_t *)ev->title, strlen(ev->title));
 		}
 	}
 
-	uint8_t sync_flag = (uint8_t)sched->synced_from_net;
-	crc = crc32_ieee_update(crc, &sync_flag, sizeof(sync_flag));
 	return crc;
 }
 
@@ -139,7 +147,13 @@ int main(void)
 
 	uint32_t wake_causes = esp_sleep_get_wakeup_causes();
 	bool key1_wake = power_mgmt_is_key1_pressed();
+	if (wake_causes == 0 || key1_wake) {
+		/* Force a redraw, even if it only happens after a sync retry */
+		rtc_state.magic = 0;
+	}
 	if (key1_wake) {
+		/* The driver starts Wi-Fi at boot; the sync below turns it back on */
+		cal_wifi_off();
 		run_schedule_menu(&sched_cfg);
 	}
 
@@ -147,12 +161,19 @@ int main(void)
 	power_mgmt_read_battery(&pwr);
 
 	static cal_schedule_t sched;
-	cal_sync_network(&sched);
+	int sync_ret = cal_sync_network(&sched);
 	int64_t sync_uptime_ms = k_uptime_get();
 
 	/* Turn off status LED before ~21s EPD refresh to save battery */
 	if (gpio_is_ready_dt(&led_g)) {
 		gpio_pin_set_dt(&led_g, 0);
+	}
+
+	if (sync_ret != 0) {
+		LOG_WRN("Sync failed (%d); keeping current screen, retrying in %u s",
+			sync_ret, SYNC_RETRY_SEC);
+		power_mgmt_enter_deep_sleep(SYNC_RETRY_SEC);
+		return 0;
 	}
 
 	struct tm next_wake_tm = sched.now_tm;

@@ -6,6 +6,8 @@
 #include <time.h>
 
 #define CAL_TOTAL_DAYS        14
+#define CAL_TIMELINE_DAYS     7  /* Days drawn with times; the rest list titles only */
+#define CAL_TIMELINE_START_MIN 360 /* 06:00 */
 #define CAL_MAX_EVENTS_DAY    8
 #define CAL_TITLE_LEN         36
 
@@ -30,12 +32,17 @@ typedef struct {
 } cal_day_t;
 
 typedef struct {
-	bool synced_from_net;
 	struct tm now_tm;
 	cal_day_t days[CAL_TOTAL_DAYS];
 } cal_schedule_t;
 
-void cal_load_sample_data(cal_schedule_t *sched, const struct tm *now_tm);
+
+/*
+ * Returns 0 with a schedule to draw, or a negative errno if the sync failed or
+ * Wi-Fi / calendars are not configured; sched is then not usable.
+ * Wi-Fi is off when this returns.
+ */
 int cal_sync_network(cal_schedule_t *sched);
+void cal_wifi_off(void);
 
 #endif /* NET_CALENDAR_H */

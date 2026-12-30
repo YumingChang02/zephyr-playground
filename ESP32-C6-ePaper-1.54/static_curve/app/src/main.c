@@ -2,15 +2,16 @@
  * ESP32-C6-ePaper-1.54 QR Code Generator & Deep Sleep App
  *
  * Flow:
- * 1. Wake up from Deep Sleep on PWR Button (GPIO 2).
+ * 1. Start on PWR Button (GPIO 2), latch battery power, keep EPD and audio rails off.
  * 2. Start Wi-Fi SoftAP ("ESP32-ePaper-QR", IP: 192.168.4.1) with DHCP server.
  * 3. Serve a responsive mobile web interface:
  *    - Input text form.
  *    - Preview & Confirmation dialog ("make user confirm input text before applying display qr").
  *    - Upon confirmation, POST /print_qr initiates rendering.
- * 4. Generate QR code matrix and render to EPD 1.54" (200x200 SSD1681).
+ * 4. Stop Wi-Fi, power the EPD, generate QR matrix and render it (200x200 SSD1681).
  * 5. Safely put EPD into deep sleep and power-gate off via TCA9554 EXIO0.
- * 6. Configure GPIO 2 wake-up source and enter deep sleep mode.
+ * 6. Release the battery latch: on battery the board turns off, on USB it enters
+ *    deep sleep with GPIO 2 as wake-up source.
  */
 
 #include <zephyr/kernel.h>
@@ -55,7 +56,9 @@ LOG_MODULE_REGISTER(main, LOG_LEVEL_INF);
 #endif
 
 #define HTTP_PORT       80
-#define INACTIVITY_TIMEOUT_SEC 180 /* 3 minutes inactivity timeout */
+#define IDLE_TIMEOUT_SEC      60  /* No phone connected */
+#define CONNECTED_TIMEOUT_SEC 180 /* Phone connected, since its last page request */
+#define PAGE_ACTIVITY_MAX_SEC 600 /* Page requests stop extending the session after this */
 #define WAKEUP_PIN      GPIO_NUM_2  /* Onboard PWR button */
 
 #define PWR_BTN_NODE DT_ALIAS(pwr_btn)
@@ -68,7 +71,32 @@ static const struct gpio_dt_spec pwr_btn = GPIO_DT_SPEC_GET(PWR_BTN_NODE, gpios)
 
 static struct k_work_delayable pwr_btn_work;
 static int pwr_btn_press_count = 0;
-static int64_t sleep_deadline_ms = 0;
+
+/* Auto-sleep timer, shared by the HTTP, net_mgmt and main threads */
+static atomic_t last_activity_ms;
+static atomic_t station_count;
+
+static void note_activity(void)
+{
+	atomic_set(&last_activity_ms, (atomic_val_t)k_uptime_get_32());
+}
+
+/* Phones re-check the captive portal in the background, so cap how long that counts */
+static void note_page_activity(void)
+{
+	if (k_uptime_get() < (int64_t)PAGE_ACTIVITY_MAX_SEC * 1000) {
+		note_activity();
+	}
+}
+
+static int32_t sleep_remaining_ms(void)
+{
+	int32_t timeout_ms = (atomic_get(&station_count) > 0 ? CONNECTED_TIMEOUT_SEC
+							      : IDLE_TIMEOUT_SEC) * 1000;
+	uint32_t idle_ms = k_uptime_get_32() - (uint32_t)atomic_get(&last_activity_ms);
+
+	return timeout_ms - (int32_t)idle_ms;
+}
 
 static void pwr_btn_work_handler(struct k_work *work)
 {
@@ -251,6 +279,7 @@ static int read_battery_status(int *out_mv, int *out_percent)
 }
 
 static struct net_if *ap_iface;
+static bool ap_started;
 static struct wifi_connect_req_params ap_config;
 static struct net_mgmt_event_callback wifi_mgmt_cb;
 static struct k_sem qr_received_sem;
@@ -280,6 +309,8 @@ static void wifi_mgmt_event_handler(struct net_mgmt_event_callback *cb,
 		} else {
 			LOG_INF("[SoftAP] >>> Station Connected to AP!");
 		}
+		atomic_inc(&station_count);
+		note_page_activity();
 		led_set_state(LED_SOLID_ON);
 		break;
 	}
@@ -292,7 +323,13 @@ static void wifi_mgmt_event_handler(struct net_mgmt_event_callback *cb,
 		} else {
 			LOG_INF("[SoftAP] <<< Station Disconnected from AP.");
 		}
-		led_set_state(LED_BLINKING_FAST);
+		if (atomic_get(&station_count) > 0) {
+			atomic_dec(&station_count);
+		}
+		note_page_activity();
+		if (atomic_get(&station_count) == 0) {
+			led_set_state(LED_BLINKING_FAST);
+		}
 		break;
 	}
 	default:
@@ -439,6 +476,7 @@ static const char HTML_PART2[] =
 static const char SUCCESS_RESP[] =
 "HTTP/1.1 200 OK\r\n"
 "Content-Type: text/plain\r\n"
+"Content-Length: 2\r\n"
 "Connection: close\r\n\r\n"
 "OK";
 
@@ -478,6 +516,7 @@ static void handle_http_client(int client_fd)
 
 	if (strncmp(buffer, "POST /upload_ota", 16) == 0) {
 		LOG_INF("[OTA] Received OTA firmware upload request");
+		note_activity();
 		/* Parse Content-Length */
 		int content_len = 0;
 		char *cl_hdr = strstr(buffer, "Content-Length: ");
@@ -542,6 +581,7 @@ static void handle_http_client(int client_fd)
 				break;
 			}
 			total_written += r;
+			note_activity(); /* Keep awake while data flows; a stalled upload times out */
 		}
 
 		if (total_written >= content_len) {
@@ -634,10 +674,8 @@ static void handle_http_client(int client_fd)
 		/* Read current battery voltage and percent + remaining time before deep sleep */
 		int vbat_mv = 0;
 		int bat_pct = 0;
-		int64_t rem_ms = (sleep_deadline_ms > 0)
-			? (sleep_deadline_ms - k_uptime_get())
-			: ((int64_t)INACTIVITY_TIMEOUT_SEC * 1000LL);
-		int rem_sec = (rem_ms > 0) ? (int)(rem_ms / 1000LL) : 0;
+		note_page_activity();
+		int rem_sec = MAX(sleep_remaining_ms(), 0) / 1000;
 		char bat_html[256];
 		if (read_battery_status(&vbat_mv, &bat_pct) == 0) {
 			snprintf(bat_html, sizeof(bat_html),
@@ -864,21 +902,48 @@ static int start_softap(void)
 		return ret;
 	}
 
+	ap_started = true;
 	LOG_INF("SoftAP '%s' started! Connect mobile device to http://%s", AP_SSID, AP_IP_STR);
 	return 0;
 }
 
+static void stop_softap(void)
+{
+	if (!ap_started) {
+		return;
+	}
+	ap_started = false;
+
+	/* Stop events first, so a late disconnect cannot restart the LED blinking */
+	net_mgmt_del_event_callback(&wifi_mgmt_cb);
+
+	int ret = net_mgmt(NET_REQUEST_WIFI_AP_DISABLE, ap_iface, NULL, 0);
+	if (ret) {
+		LOG_ERR("Failed to disable SoftAP: %d", ret);
+	} else {
+		LOG_INF("SoftAP stopped");
+	}
+}
+
+#define QR_MAX_VERSION 10
+
 static void render_qr_to_epd(const char *text)
 {
-	uint8_t qrcode[qrcodegen_BUFFER_LEN_MAX];
-	uint8_t tempBuffer[qrcodegen_BUFFER_LEN_MAX];
+	uint8_t qrcode[qrcodegen_BUFFER_LEN_FOR_VERSION(QR_MAX_VERSION)];
+	uint8_t tempBuffer[qrcodegen_BUFFER_LEN_FOR_VERSION(QR_MAX_VERSION)];
 
 	bool ok = qrcodegen_encodeText(text, tempBuffer, qrcode,
 				       qrcodegen_Ecc_LOW,
-				       qrcodegen_VERSION_MIN, 10,
+				       qrcodegen_VERSION_MIN, QR_MAX_VERSION,
 				       qrcodegen_Mask_AUTO, true);
 	if (!ok) {
 		LOG_ERR("Failed to encode QR code for text: %s", text);
+		return;
+	}
+
+	/* The panel stays unpowered until there is something to draw */
+	if (epd_init() < 0) {
+		LOG_ERR("Failed to initialize EPD");
 		return;
 	}
 
@@ -918,6 +983,7 @@ static void render_qr_to_epd(const char *text)
 
 static void enter_deep_sleep(void)
 {
+	stop_softap();
 	led_set_state(LED_OFF);
 
 	LOG_INF("Putting EPD into deep sleep and cutting power rail...");
@@ -936,6 +1002,11 @@ static void enter_deep_sleep(void)
 
 int main(void)
 {
+	/* First: hold battery power on, so PWR can be released */
+	if (board_power_init() < 0) {
+		LOG_ERR("Failed to set up board power rails");
+	}
+
 	/* Confirm currently running image if booted via MCUboot */
 	if (!boot_is_img_confirmed()) {
 		LOG_INF("Confirming running firmware image in MCUboot...");
@@ -954,25 +1025,30 @@ int main(void)
 	led_set_state(LED_BLINKING_FAST); /* Wi-Fi preparing / AP starting */
 	pwr_btn_init();
 
-	/* Initialize EPD hardware */
-	if (epd_init() < 0) {
-		LOG_ERR("Failed to initialize EPD");
-	}
-
-	/* Start SoftAP & DHCP */
+	/* Start SoftAP & DHCP. Without it there is no way to submit a QR, so do not wait. */
 	if (start_softap() < 0) {
-		LOG_ERR("Failed to initialize SoftAP");
+		LOG_ERR("Failed to initialize SoftAP. Powering off.");
+		enter_deep_sleep();
 	}
 
 	/* Wait for user to confirm input and submit QR from web UI */
-	sleep_deadline_ms = k_uptime_get() + ((int64_t)INACTIVITY_TIMEOUT_SEC * 1000LL);
-	LOG_INF("Waiting for QR input from mobile client (timeout: %d s)...", INACTIVITY_TIMEOUT_SEC);
-	if (k_sem_take(&qr_received_sem, K_SECONDS(INACTIVITY_TIMEOUT_SEC)) != 0) {
-		LOG_WRN("Inactivity timeout (%d s) reached without input. Entering deep sleep to save battery.",
-			INACTIVITY_TIMEOUT_SEC);
-	} else {
-		/* Render confirmed QR code to screen */
+	note_activity();
+	LOG_INF("Waiting for QR input (timeout: %d s, %d s with a phone connected)...",
+		IDLE_TIMEOUT_SEC, CONNECTED_TIMEOUT_SEC);
+
+	/* Re-check every second: activity and connections move the deadline */
+	bool qr_received = false;
+	int32_t remaining_ms;
+	while (!qr_received && (remaining_ms = sleep_remaining_ms()) > 0) {
+		qr_received = k_sem_take(&qr_received_sem, K_MSEC(MIN(remaining_ms, 1000))) == 0;
+	}
+
+	if (qr_received) {
+		k_msleep(200); /* Let the HTTP response reach the phone */
+		stop_softap();
 		render_qr_to_epd(pending_qr_text);
+	} else {
+		LOG_WRN("No activity. Powering off to save battery.");
 	}
 
 	/* Fall to sleep mode again */

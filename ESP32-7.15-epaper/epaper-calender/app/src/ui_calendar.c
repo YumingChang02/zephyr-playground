@@ -10,7 +10,7 @@
 #define DAY_COL_W       84
 #define TIMELINE_X      (DAY_COL_W + 6)             /* 90 */
 #define TIMELINE_W      378                         /* Fixed 378 px width for both 06-18 and 06-24 */
-#define TIMELINE_START_MIN 360                      /* 06:00 */
+#define TIMELINE_START_MIN CAL_TIMELINE_START_MIN
 #define LEFT_W          (TIMELINE_X + TIMELINE_W + 6) /* 474 */
 #define RIGHT_X         LEFT_W
 #define RIGHT_W         (EPD_WIDTH - LEFT_W)        /* 326 */
@@ -66,7 +66,7 @@ static void draw_status_bar(const cal_schedule_t *sched,
 	/* Interleaved left title: WED  (06)  MM-DD  (12)  SYNC:OK  (18)  [(24)] */
 	gfx_draw_text(18, 12, sched->days[0].wday_str, GFX_WHITE, GFX_BLACK, 2);
 
-	const char *sync_str = sched->synced_from_net ? "SYNC:OK" : "SYNC:DEMO";
+	const char *sync_str = "SYNC:OK";
 	int sync_w = (int)strlen(sync_str) * 12;
 
 	if (show_evening) {

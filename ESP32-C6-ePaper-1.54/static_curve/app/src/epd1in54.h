@@ -8,6 +8,7 @@
 #define EPD_HEIGHT      200
 #define EPD_BUFFER_SIZE ((EPD_WIDTH * EPD_HEIGHT) / 8) // 5000 bytes
 
+int board_power_init(void); /* Call first in main(): latches battery power */
 int epd_init(void);
 void epd_clear_black(void);
 void epd_clear_white(void);
