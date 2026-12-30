@@ -1,0 +1,9 @@
+/* 16 MB flash; the DevKitC board definition assumes 8 MB */
+&flash0 {
+	reg = <0x0 DT_SIZE_M(16)>;
+	ranges = <0x0 0x0 DT_SIZE_M(16)>;
+
+	/delete-node/ partitions;
+};
+
+#include <espressif/partitions_0x2000_default_16M.dtsi>
