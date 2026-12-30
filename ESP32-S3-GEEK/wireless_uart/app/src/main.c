@@ -305,6 +305,10 @@ int main(void)
 			.pkt_size = ble.pkt_size,
 			.fec_tier = ble.fec_tier,
 			.fec_n = ble.fec_n,
+			.rssi = ble.rssi,
+			.tx_power_qdbm = (active_transport == APP_TRANSPORT_ESPNOW)
+						 ? espnow_uart_get_power_qdbm()
+						 : 0U,
 #ifdef CONFIG_APP_OTA
 			.ota_active = ota.sending || ota.receiving,
 			.ota_pct = ota.pct,

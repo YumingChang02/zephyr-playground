@@ -27,6 +27,8 @@ struct lcd_ui_state {
 	uint16_t pkt_size;
 	uint8_t fec_tier;
 	uint8_t fec_n;
+	int8_t rssi;           /* ESP-NOW: peer signal heard here, dBm; 0 = unknown */
+	uint8_t tx_power_qdbm; /* ESP-NOW: transmit power, quarter dBm; 0 = unknown */
 	bool ota_active;
 	uint8_t ota_pct;
 };

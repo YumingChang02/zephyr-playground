@@ -8,7 +8,7 @@ Bidirectional wireless UART bridge for the **Waveshare ESP32-S3-GEEK** (`esp32s3
 | **USB Serial/JTAG** | USB-A (`&usb_serial`) | Zephyr `LOG_*` console & `wuart` shell |
 | **Hardware UART0** | `GPIO 43` (TXD), `GPIO 44` (RXD) | Data UART bridged over BLE or ESP-NOW |
 | **Trigger Button (`sw0`)** | `GPIO 0` (BOOT) | Press to open 60s pairing/discovery window |
-| **ST7789 LCD** | 240x136 (`SPI2`, BL `GPIO 7`) | Role, transport mode, baud, live TX/RX bps, FEC & pkt size |
+| **ST7789 LCD** | 240x136 (`SPI2`, BL `GPIO 7`) | Role, transport mode, baud, live TX/RX bps, FEC & pkt size; ESP-NOW signal & transmit power |
 
 ## Build & Flash
 ```bash
@@ -81,7 +81,7 @@ At 18 dBm and above, a board's own transmitter can corrupt bytes arriving on its
   - ESP-NOW uses the shorter ladder described above; the full ladder below is for BLE.
   - **Tighten ladder**: Enables/tightens XOR parity `FEC` first (`OFF → N=10 → N=6 → N=4`), then steps down packet size (`232 B → 180 B → 128 B → 64 B`). Partial groups (`>= 2` packets) flush parity after `20 ms` (`fec_flush_work`).
   - **Recovery ladder**: Relaxes `FEC` (`N=4 → N=6 → N=10 → OFF`) at the current packet size, then steps packet size up starting at `FEC N=6` to cushion the transition.
-  - **LCD & Logs**: The ST7789 LCD shows `F:OFF`/`F:10`/`F:6`/`F:4` + 4 tier boxes next to `TX`, and `<size>B` + 4 tier boxes next to `RX`.
+  - **LCD & Logs**: The ST7789 LCD shows `F:OFF`/`F:10`/`F:6`/`F:4` + 4 tier boxes next to `TX`, and `<size>B` + 4 tier boxes next to `RX`. In ESP-NOW mode it also shows `SIG` (how strongly this board hears the other one: green above -75 dBm, amber to -82 dBm, then red; `--` when not linked) and `PWR` (this board's current transmit power).
 
 ### Packet Structure (8-Byte ARQ Header)
 ```text

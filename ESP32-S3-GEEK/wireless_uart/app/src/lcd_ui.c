@@ -15,6 +15,10 @@ LOG_MODULE_REGISTER(lcd_ui, LOG_LEVEL_INF);
 #define LCD_MAX_W 320
 #define LCD_STRIP_H 16
 
+/* Signal colors: green above GOOD, red at or below WEAK (where ESP-NOW leaves 2 Mbps) */
+#define LCD_RSSI_GOOD_DBM (-75)
+#define LCD_RSSI_WEAK_DBM (-82)
+
 static const struct device *const display_dev = DEVICE_DT_GET_OR_NULL(DT_CHOSEN(zephyr_display));
 static const struct gpio_dt_spec bl_spec = GPIO_DT_SPEC_GET_OR(DT_ALIAS(lcd_bl), gpios, {0});
 
@@ -267,6 +271,9 @@ void lcd_ui_update(const struct lcd_ui_state *state)
 	char fec_str[12];
 	char buf_line[20];
 	char err_line[24];
+	char sig_str[16] = "";
+	char pwr_str[16] = "";
+	uint16_t sig_col = muted;
 
 	uint8_t pct = (state->buf_pct > 100U) ? 100U : state->buf_pct;
 	uint8_t dpct = (state->drop_pct > 100U) ? 100U : state->drop_pct;
@@ -286,9 +293,30 @@ void lcd_ui_update(const struct lcd_ui_state *state)
 	snprintf(buf_line, sizeof(buf_line), buf_alert ? "BUF!%u%%" : "BUF:%u%%", pct);
 	snprintf(err_line, sizeof(err_line), "D:%u%% R:%u%%", dpct, rpct);
 
+	if (state->transport == APP_TRANSPORT_ESPNOW) {
+		if (state->ble_connected && state->rssi < 0) {
+			snprintf(sig_str, sizeof(sig_str), "SIG:%ddBm", state->rssi);
+			sig_col = (state->rssi > LCD_RSSI_GOOD_DBM)
+					  ? green
+					  : ((state->rssi > LCD_RSSI_WEAK_DBM) ? amber : red);
+		} else {
+			snprintf(sig_str, sizeof(sig_str), "SIG:--");
+		}
+		if (state->tx_power_qdbm > 0U) {
+			snprintf(pwr_str, sizeof(pwr_str), "PWR:%udBm", state->tx_power_qdbm / 4U);
+		} else {
+			snprintf(pwr_str, sizeof(pwr_str), "PWR:--");
+		}
+	}
+
 	int role_x = (int)lcd_w - (int)strlen(role_str) * 12 - 8;
 	int y_mode = (lcd_h >= 160) ? 28 : 24;
 	int y_baud = (lcd_h >= 160) ? 48 : 36;
+	/* Small text at the right edge; beside the baud rate only if the mode text is large */
+	int y_sig = (lcd_w >= 300) ? y_baud : y_mode;
+	int y_pwr = (lcd_w >= 300) ? y_baud + 9 : y_baud;
+	int sig_x = (int)lcd_w - (int)strlen(sig_str) * 6 - 8;
+	int pwr_x = (int)lcd_w - (int)strlen(pwr_str) * 6 - 8;
 	int y_div = (lcd_h >= 160) ? 66 : 48;
 	int y_tx = (lcd_h >= 160) ? 72 : 53;
 	int y_rx = (lcd_h >= 160) ? 94 : 73;
@@ -322,6 +350,8 @@ void lcd_ui_update(const struct lcd_ui_state *state)
 
 		strip_draw_text(y0, 8, y_mode, mode_str, mode_col, (lcd_w >= 300) ? 2 : 1);
 		strip_draw_text(y0, 8, y_baud, baud_line, muted, (lcd_w >= 300) ? 2 : 1);
+		strip_draw_text(y0, sig_x, y_sig, sig_str, sig_col, 1);
+		strip_draw_text(y0, pwr_x, y_pwr, pwr_str, muted, 1);
 
 		int meta_scale = (lcd_w >= 300) ? 2 : 1;
 		int meta_char_w = 6 * meta_scale;
