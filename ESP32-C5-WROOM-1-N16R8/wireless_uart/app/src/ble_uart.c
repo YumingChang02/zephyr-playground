@@ -177,6 +177,7 @@ static size_t ble_arq_max_raw_frame(void)
 
 static void ble_arq_on_give_up(void)
 {
+	wuart_arq_reset();
 	if (active_conn) {
 		bt_conn_disconnect(active_conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
 	}

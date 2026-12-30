@@ -19,6 +19,7 @@ LOG_MODULE_REGISTER(wuart_arq, LOG_LEVEL_INF);
 #define WUART_FEC_FLUSH_MS 20U
 #define WUART_MAX_RETRIES 30U
 #define WUART_DUP_ACK_THRESH 3U
+#define WUART_RESET_WAIT_MS 50
 #define WUART_ADAPT_DOWN_COOLDOWN_MS 10000
 #define WUART_ADAPT_UP_COOLDOWN_MS 30000
 /* Marks an OOB packet in stored lengths. FEC XORs it too, so recovery restores it */
@@ -101,6 +102,13 @@ static struct k_work_delayable requeue_work;
 static APP_PSRAM_BSS uint8_t requeue_buf[WUART_REQUEUE_SIZE];
 static struct ring_buf unacked_requeue_rb = RING_BUF_INIT(requeue_buf, WUART_REQUEUE_SIZE);
 static APP_PSRAM_BSS uint8_t requeue_tmp[WUART_REQUEUE_SIZE];
+
+/* Packets of the last session at the front of the requeue buffer; needs requeue_lock */
+static struct {
+	uint16_t seq;
+	uint16_t len;
+} unresolved[WUART_TX_WIN_MAX];
+static uint8_t unresolved_cnt;
 
 static void arq_schedule(struct k_work_delayable *dwork, k_timeout_t delay)
 {
@@ -364,9 +372,10 @@ static void retx_work_handler(struct k_work *work)
 	}
 
 	if (give_up) {
-		wuart_arq_reset();
 		if (arq_ops.on_give_up) {
 			arq_ops.on_give_up();
+		} else {
+			wuart_arq_reset();
 		}
 		return;
 	}
@@ -566,6 +575,10 @@ void wuart_arq_init(const struct wuart_arq_ops *ops)
 
 void wuart_arq_reset(void)
 {
+	/* A packet being sent right now would reach the peer without being tracked here */
+	bool have_send_lock = arq_ops.reset_waits &&
+			      k_mutex_lock(&send_lock, K_MSEC(WUART_RESET_WAIT_MS)) == 0;
+
 	k_mutex_lock(&arq_lock, K_FOREVER);
 	k_mutex_lock(&requeue_lock, K_FOREVER);
 	arq_gen++;
@@ -574,6 +587,11 @@ void wuart_arq_reset(void)
 	uint32_t queued = ring_buf_get(&unacked_requeue_rb, requeue_tmp, sizeof(requeue_tmp));
 	uint32_t lost = 0;
 
+	/* Without new packets, what an earlier reset saved is still unresolved */
+	if (tx_inflight > 0U) {
+		unresolved_cnt = 0;
+	}
+
 	for (uint8_t idx = 0; idx < WUART_TX_WIN_MAX; idx++) {
 		struct wuart_tx_slot *s = &tx_win[(tx_head + idx) % WUART_TX_WIN_MAX];
 
@@ -581,8 +599,13 @@ void wuart_arq_reset(void)
 		    (s->buf[1] & ~WUART_FLAG_ACK) != WUART_PKT_OOB) {
 			uint32_t len = s->len - WUART_HDR_SIZE;
 
-			lost += len - ring_buf_put(&unacked_requeue_rb, s->buf + WUART_HDR_SIZE,
-						   len);
+			uint32_t put = ring_buf_put(&unacked_requeue_rb, s->buf + WUART_HDR_SIZE,
+						    len);
+
+			unresolved[unresolved_cnt].seq = s->seq;
+			unresolved[unresolved_cnt].len = (uint16_t)put;
+			unresolved_cnt++;
+			lost += len - put;
 		}
 	}
 	lost += queued - ring_buf_put(&unacked_requeue_rb, requeue_tmp, queued);
@@ -615,6 +638,40 @@ void wuart_arq_reset(void)
 	k_work_cancel_delayable(&ack_work);
 	k_work_cancel_delayable(&fec_flush_work);
 	k_work_cancel_delayable(&requeue_work);
+	if (have_send_lock) {
+		k_mutex_unlock(&send_lock);
+	}
+}
+
+bool wuart_arq_get_delivered(uint16_t *next_seq)
+{
+	k_mutex_lock(&arq_lock, K_FOREVER);
+	bool any = rx_has_ack;
+
+	*next_seq = rx_expected_seq;
+	k_mutex_unlock(&arq_lock);
+	return any;
+}
+
+void wuart_arq_resume(bool known, uint16_t peer_next_seq)
+{
+	uint32_t delivered = 0;
+
+	k_mutex_lock(&requeue_lock, K_FOREVER);
+	for (uint8_t i = 0; known && i < unresolved_cnt; i++) {
+		if ((int16_t)(unresolved[i].seq - peer_next_seq) < 0) {
+			delivered += unresolved[i].len;
+		}
+	}
+	unresolved_cnt = 0;
+	ring_buf_consume(&unacked_requeue_rb, delivered);
+
+	uint32_t left = ring_buf_size_get(&unacked_requeue_rb);
+
+	k_mutex_unlock(&requeue_lock);
+	if (delivered > 0U || left > 0U) {
+		LOG_INF("Resuming: %u B had arrived, sending %u B again", delivered, left);
+	}
 }
 
 void wuart_arq_on_ready(void)

@@ -20,12 +20,15 @@ LOG_MODULE_REGISTER(espnow_uart, LOG_LEVEL_INF);
 #define ENOW_PKT_HELLO_ACK 0x15U
 #define ENOW_PKT_SYNC 0x16U
 #define ENOW_PKT_PAKE 0x17U
+/* 0x18 is the S3-GEEK's transmit power report; ignored here */
+#define ENOW_PKT_RESUME 0x19U /* older firmware ignores it */
 #define ENOW_PKT_MAX ESP_NOW_MAX_DATA_LEN /* 250 B */
 #define ENOW_RX_QUEUE_LEN 32
 
 #define ENOW_HELLO_FLAG_PIN_REQ 0x01U
 #define ENOW_SYNC_FLAG_REPLY 0x01U
 #define ENOW_SYNC_FLAG_LR 0x02U /* sender can receive the Long Range rate */
+#define ENOW_SYNC_FLAG_RESUME 0x08U /* sender also sends ENOW_PKT_RESUME */
 
 /* Move to a slower rate below these signal levels; back up once this much better */
 #define ENOW_RSSI_1M_DBM (-82)
@@ -63,6 +66,17 @@ struct enow_sync_payload {
 	uint32_t sid;
 	uint32_t echo;
 	uint8_t flags;
+} __packed;
+
+/*
+ * Sent before every SYNC: the last session in which the sender received data, and the
+ * sequence number it expected next. The other side then resends only what is missing.
+ */
+struct enow_resume_payload {
+	uint32_t sid; /* sender's new session ID, as in the SYNC that follows */
+	uint32_t old_sid;
+	uint32_t old_peer_sid;
+	uint16_t next_seq;
 } __packed;
 
 /* Lock-step PIN key exchange: Central sends a step, Peripheral answers the same step */
@@ -118,6 +132,10 @@ static uint8_t peer_mac[ESP_NOW_ETH_ALEN];
 static uint32_t local_sid;
 static uint32_t peer_sid;
 static uint32_t sync_tries;
+static uint32_t open_sid; /* session IDs of the last link that opened */
+static uint32_t open_peer_sid;
+static struct enow_resume_payload own_resume;
+static struct enow_resume_payload peer_resume;
 
 /* Send rates, fastest first. Resend timeouts cover a full window in the air */
 enum enow_rate {
@@ -434,17 +452,27 @@ static void send_sync(bool want_reply)
 	struct enow_sync_payload sp = {
 		.sid = local_sid,
 		.echo = peer_sid,
-		.flags = (want_reply ? ENOW_SYNC_FLAG_REPLY : 0U) |
+		.flags = ENOW_SYNC_FLAG_RESUME | (want_reply ? ENOW_SYNC_FLAG_REPLY : 0U) |
 			 (local_lr ? ENOW_SYNC_FLAG_LR : 0U),
 	};
 
+	own_resume.sid = local_sid;
+	send_ctrl(peer_mac, ENOW_PKT_RESUME, &own_resume, sizeof(own_resume));
 	send_ctrl(peer_mac, ENOW_PKT_SYNC, &sp, sizeof(sp));
 }
 
 /* Close the link, restart ARQ numbering and negotiate a new session with peer_mac */
 static void link_start(void)
 {
+	uint16_t next_seq;
+
 	peer_ready = false;
+	/* Keep the older note if no data came: the peer may never have opened that session */
+	if (wuart_arq_get_delivered(&next_seq)) {
+		own_resume.old_sid = open_sid;
+		own_resume.old_peer_sid = open_peer_sid;
+		own_resume.next_seq = next_seq;
+	}
 	wuart_arq_reset();
 	new_local_sid();
 	peer_sid = 0U;
@@ -484,7 +512,10 @@ static void handle_sync(const uint8_t *src, const struct enow_sync_payload *sp)
 		peer_sid = sp->sid;
 	}
 
-	bool opened = !peer_ready && sp->echo == local_sid;
+	/* If the peer's RESUME got lost, wait for the next one: every SYNC comes with one */
+	bool can_resume = (sp->flags & ENOW_SYNC_FLAG_RESUME) != 0U;
+	bool opened = !peer_ready && sp->echo == local_sid &&
+		      (!can_resume || peer_resume.sid == sp->sid);
 
 	/* Answer before opening the link so the peer opens ahead of our first DATA */
 	if (opened || (sp->flags & ENOW_SYNC_FLAG_REPLY)) {
@@ -494,6 +525,12 @@ static void handle_sync(const uint8_t *src, const struct enow_sync_payload *sp)
 		k_work_cancel_delayable(&sync_work);
 		pick_auto_rate();
 		apply_link_rate();
+		wuart_arq_resume(can_resume && open_sid != 0U &&
+					 peer_resume.old_sid == open_peer_sid &&
+					 peer_resume.old_peer_sid == open_sid,
+				 peer_resume.next_seq);
+		open_sid = local_sid;
+		open_peer_sid = peer_sid;
 		peer_ready = true;
 		LOG_INF("ESP-NOW link ready");
 		wuart_arq_on_ready();
@@ -815,7 +852,7 @@ static void handle_rx_msg(const struct enow_rx_msg *msg)
 
 	uint8_t type = msg->data[1];
 
-	if (type < ENOW_PKT_HELLO || type > ENOW_PKT_PAKE) {
+	if (type < ENOW_PKT_HELLO || type > ENOW_PKT_RESUME) {
 		if (peer_ready && memcmp(msg->src_addr, peer_mac, ESP_NOW_ETH_ALEN) == 0) {
 			wuart_arq_on_rx_frame(msg->data, msg->len);
 		}
@@ -834,6 +871,11 @@ static void handle_rx_msg(const struct enow_rx_msg *msg)
 	if (type == ENOW_PKT_SYNC) {
 		if (len == sizeof(struct enow_sync_payload)) {
 			handle_sync(msg->src_addr, (const struct enow_sync_payload *)payload);
+		}
+	} else if (type == ENOW_PKT_RESUME) {
+		if (len == sizeof(peer_resume) && peer_known &&
+		    memcmp(msg->src_addr, peer_mac, ESP_NOW_ETH_ALEN) == 0) {
+			memcpy(&peer_resume, payload, sizeof(peer_resume));
 		}
 	} else if (type == ENOW_PKT_PAKE) {
 		const struct enow_pake_payload *pp = (const struct enow_pake_payload *)payload;
@@ -990,6 +1032,7 @@ int espnow_uart_init(enum app_ble_role role, const char *device_name, ble_uart_r
 		.max_raw_frame = enow_arq_max_raw_frame,
 		.retx_timeout_ms = enow_arq_retx_timeout_ms,
 		.on_give_up = enow_arq_on_give_up,
+		.reset_waits = true,
 		.on_rx_data = enow_arq_on_rx_data,
 		.rate_step = enow_arq_rate_step,
 		.max_fec_tier = 2U, /* N=6: ESP-NOW already retries in hardware */

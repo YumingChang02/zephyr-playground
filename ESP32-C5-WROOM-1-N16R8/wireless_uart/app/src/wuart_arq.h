@@ -22,19 +22,29 @@ struct wuart_arq_ops {
 	bool (*is_ready)(void);
 	size_t (*max_raw_frame)(void);
 	uint32_t (*retx_timeout_ms)(void);
-	void (*on_give_up)(void);
+	void (*on_give_up)(void); /* must restart the link and call wuart_arq_reset() */
 	void (*on_rx_data)(const uint8_t *data, size_t len);
 	/* Optional: move to a slower (or faster) radio rate; false if not appropriate */
 	bool (*rate_step)(bool slower);
 	uint8_t max_fec_tier; /* highest tiers the adaptation may use */
 	uint8_t max_pkt_tier;
 	const char *tag;
+	/* wuart_arq_reset() may wait for a send in progress (raw_send never needs wq) */
+	bool reset_waits;
 	struct k_work_q *wq; /* runs ACK, retransmit, FEC-flush and requeue work */
 };
 
 void wuart_arq_init(const struct wuart_arq_ops *ops);
 void wuart_arq_reset(void);
 void wuart_arq_on_ready(void);
+
+/*
+ * Resuming after a restart, so that nothing is delivered twice: before resetting, note
+ * how far the peer's packets were delivered; before the new session opens, tell ARQ how
+ * far the peer got with ours. Without that, everything un-ACKed is sent again.
+ */
+bool wuart_arq_get_delivered(uint16_t *next_seq); /* false = nothing in this session */
+void wuart_arq_resume(bool known, uint16_t peer_next_seq);
 void wuart_arq_on_rx_frame(const uint8_t *raw, size_t raw_len);
 int wuart_arq_send(const uint8_t *data, size_t len);
 
