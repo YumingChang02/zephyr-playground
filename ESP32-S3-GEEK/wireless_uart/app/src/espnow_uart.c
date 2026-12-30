@@ -20,6 +20,7 @@ LOG_MODULE_REGISTER(espnow_uart, LOG_LEVEL_INF);
 #define ENOW_PKT_SYNC 0x16U
 #define ENOW_PKT_PAKE 0x17U
 #define ENOW_PKT_POWER 0x18U /* older firmware ignores it */
+#define ENOW_PKT_RESUME 0x19U /* older firmware ignores it */
 #define ENOW_PKT_SMALL ESP_NOW_MAX_DATA_LEN  /* 250 B: ESP-NOW v1 */
 #define ENOW_PKT_MAX ESP_NOW_MAX_DATA_LEN_V2 /* 1470 B */
 BUILD_ASSERT(ENOW_PKT_MAX <= WUART_ARQ_PKT_MAX);
@@ -29,6 +30,7 @@ BUILD_ASSERT(ENOW_PKT_MAX <= WUART_ARQ_PKT_MAX);
 #define ENOW_SYNC_FLAG_REPLY 0x01U
 #define ENOW_SYNC_FLAG_BIG 0x04U /* sender can receive ENOW_PKT_MAX */
 #define ENOW_SYNC_FLAG_LR 0x02U /* sender can receive the Long Range rate */
+#define ENOW_SYNC_FLAG_RESUME 0x08U /* sender also sends ENOW_PKT_RESUME */
 
 /* Un-ACKed bytes: enough to keep the radio busy, and fits in the peer's UART TX buffer */
 #define ENOW_INFLIGHT_MAX WUART_ARQ_INFLIGHT_MAX
@@ -57,6 +59,7 @@ BUILD_ASSERT(ENOW_PKT_MAX <= WUART_ARQ_PKT_MAX);
 #define ENOW_POWER_FAST_MS 200U
 #define ENOW_POWER_SLOW_MS 1000U
 #define ENOW_POWER_LOST_MS 5000
+#define ENOW_POWER_RECOVER_MS 10000 /* after a dropout, before going to full power */
 
 #define ENOW_BEACON_MS 500U
 #define ENOW_SYNC_FAST_MS 200U
@@ -88,6 +91,17 @@ struct enow_sync_payload {
 	uint32_t sid;
 	uint32_t echo;
 	uint8_t flags;
+} __packed;
+
+/*
+ * Sent before every SYNC: the last session in which the sender received data, and the
+ * sequence number it expected next. The other side then resends only what is missing.
+ */
+struct enow_resume_payload {
+	uint32_t sid; /* sender's new session ID, as in the SYNC that follows */
+	uint32_t old_sid;
+	uint32_t old_peer_sid;
+	uint16_t next_seq;
 } __packed;
 
 /* Lets the receiver work out the path loss, and tells it the loss in the other direction */
@@ -150,6 +164,10 @@ static uint8_t peer_mac[ESP_NOW_ETH_ALEN];
 static uint32_t local_sid;
 static uint32_t peer_sid;
 static uint32_t sync_tries;
+static uint32_t open_sid; /* session IDs of the last link that opened */
+static uint32_t open_peer_sid;
+static struct enow_resume_payload own_resume;
+static struct enow_resume_payload peer_resume;
 
 /* Send rates, fastest first. Resend timeouts cover a full window in the air */
 enum enow_rate {
@@ -189,6 +207,8 @@ static uint32_t power_reports;   /* received since the link opened or went quiet
 static uint32_t power_tries;     /* sent since the link opened */
 static int64_t power_report_ms;  /* last one received */
 static atomic_t power_boost;     /* dB */
+static int power_recover_dbm;    /* used instead of full power ... */
+static int64_t power_recover_until; /* ... until this uptime */
 
 static bool pairing_open;
 static enum wuart_pin_ui_mode pin_mode;
@@ -227,6 +247,7 @@ static struct k_work cmd_work;
 
 static void link_start(void);
 static void post_cmd(int cmd);
+static bool power_step(bool up);
 
 static void enow_schedule(struct k_work_delayable *dwork, k_timeout_t delay)
 {
@@ -281,6 +302,12 @@ static uint32_t enow_arq_retx_timeout_ms(void)
 static void enow_arq_on_give_up(void)
 {
 	link_start();
+}
+
+/* A stronger signal may get through before the link has to restart */
+static void enow_arq_on_stall(void)
+{
+	(void)power_step(true);
 }
 
 static void enow_arq_on_rx_data(const uint8_t *data, size_t len)
@@ -393,7 +420,9 @@ static int wanted_power(void)
 		return power_mode;
 	}
 	if (!peer_ready || pairing_open || loss_out == 0U || power_reports < ENOW_POWER_CONFIRM) {
-		return ENOW_POWER_MAX_DBM;
+		return (!pairing_open && k_uptime_get() < power_recover_until)
+			       ? power_recover_dbm
+			       : ENOW_POWER_MAX_DBM;
 	}
 
 	int need = ENOW_POWER_TARGET_DBM + (int)atomic_get(&power_boost) + loss_out;
@@ -428,6 +457,17 @@ static void apply_power(void)
 	LOG_INF("ESP-NOW power: %d dBm (%s, path loss %u dB)", dbm,
 		power_mode == 0U ? "auto" : "fixed", loss_out);
 	power_dbm = dbm;
+}
+
+/* The link dropped: retry a bit above the power that worked, full power only after that */
+static void recover_power(void)
+{
+	if (loss_out == 0U || power_reports < ENOW_POWER_CONFIRM) {
+		return; /* nothing known, or already recovering */
+	}
+	power_recover_dbm = MAX(power_dbm, MIN(power_dbm + ENOW_POWER_BOOST_DB,
+					       ENOW_POWER_CLEAN_DBM));
+	power_recover_until = k_uptime_get() + ENOW_POWER_RECOVER_MS;
 }
 
 static void forget_power_reports(void)
@@ -556,11 +596,13 @@ static void send_sync(bool want_reply)
 	struct enow_sync_payload sp = {
 		.sid = local_sid,
 		.echo = peer_sid,
-		.flags = (want_reply ? ENOW_SYNC_FLAG_REPLY : 0U) |
+		.flags = ENOW_SYNC_FLAG_RESUME | (want_reply ? ENOW_SYNC_FLAG_REPLY : 0U) |
 			 (local_lr ? ENOW_SYNC_FLAG_LR : 0U) |
 			 (local_big ? ENOW_SYNC_FLAG_BIG : 0U),
 	};
 
+	own_resume.sid = local_sid;
+	send_ctrl(peer_mac, ENOW_PKT_RESUME, &own_resume, sizeof(own_resume));
 	send_ctrl(peer_mac, ENOW_PKT_SYNC, &sp, sizeof(sp));
 }
 
@@ -572,7 +614,8 @@ static void power_work_handler(struct k_work *work)
 		return;
 	}
 	if (power_reports > 0U && k_uptime_get() - power_report_ms > ENOW_POWER_LOST_MS) {
-		LOG_WRN("ESP-NOW peer went quiet; back to full power");
+		LOG_WRN("ESP-NOW peer went quiet; raising power");
+		recover_power();
 		forget_power_reports();
 	}
 	/* Before the report, so that it states the power it is sent with */
@@ -617,11 +660,20 @@ static void handle_power(const struct enow_power_payload *pp, int rssi)
 /* Close the link, restart ARQ numbering and negotiate a new session with peer_mac */
 static void link_start(void)
 {
+	uint16_t next_seq;
+
 	peer_ready = false;
+	/* Keep the older note if no data came: the peer may never have opened that session */
+	if (wuart_arq_get_delivered(&next_seq)) {
+		own_resume.old_sid = open_sid;
+		own_resume.old_peer_sid = open_peer_sid;
+		own_resume.next_seq = next_seq;
+	}
 	wuart_arq_reset();
 	new_local_sid();
 	peer_sid = 0U;
 	sync_tries = 0U;
+	recover_power();
 	forget_power_reports();
 	atomic_set(&power_boost, 0);
 	apply_power();
@@ -635,6 +687,7 @@ static void sync_work_handler(struct k_work *work)
 	if (!peer_known || peer_ready) {
 		return;
 	}
+	apply_power();
 	apply_probe_rate();
 	send_sync(true);
 	if (sync_tries < ENOW_SYNC_FAST_TRIES) {
@@ -661,7 +714,10 @@ static void handle_sync(const uint8_t *src, const struct enow_sync_payload *sp)
 		peer_sid = sp->sid;
 	}
 
-	bool opened = !peer_ready && sp->echo == local_sid;
+	/* If the peer's RESUME got lost, wait for the next one: every SYNC comes with one */
+	bool can_resume = (sp->flags & ENOW_SYNC_FLAG_RESUME) != 0U;
+	bool opened = !peer_ready && sp->echo == local_sid &&
+		      (!can_resume || peer_resume.sid == sp->sid);
 
 	/* Answer before opening the link so the peer opens ahead of our first DATA */
 	if (opened || (sp->flags & ENOW_SYNC_FLAG_REPLY)) {
@@ -671,6 +727,12 @@ static void handle_sync(const uint8_t *src, const struct enow_sync_payload *sp)
 		k_work_cancel_delayable(&sync_work);
 		pick_auto_rate();
 		apply_link_rate();
+		wuart_arq_resume(can_resume && open_sid != 0U &&
+					 peer_resume.old_sid == open_peer_sid &&
+					 peer_resume.old_peer_sid == open_sid,
+				 peer_resume.next_seq);
+		open_sid = local_sid;
+		open_peer_sid = peer_sid;
 		peer_ready = true;
 		LOG_INF("ESP-NOW link ready");
 		power_tries = 0U;
@@ -994,7 +1056,7 @@ static void handle_rx_msg(const struct enow_rx_msg *msg)
 
 	uint8_t type = msg->data[1];
 
-	if (type < ENOW_PKT_HELLO || type > ENOW_PKT_POWER) {
+	if (type < ENOW_PKT_HELLO || type > ENOW_PKT_RESUME) {
 		if (peer_ready && memcmp(msg->src_addr, peer_mac, ESP_NOW_ETH_ALEN) == 0) {
 			wuart_arq_on_rx_frame(msg->data, msg->len);
 		}
@@ -1013,6 +1075,11 @@ static void handle_rx_msg(const struct enow_rx_msg *msg)
 	if (type == ENOW_PKT_SYNC) {
 		if (len == sizeof(struct enow_sync_payload)) {
 			handle_sync(msg->src_addr, (const struct enow_sync_payload *)payload);
+		}
+	} else if (type == ENOW_PKT_RESUME) {
+		if (len == sizeof(peer_resume) && peer_known &&
+		    memcmp(msg->src_addr, peer_mac, ESP_NOW_ETH_ALEN) == 0) {
+			memcpy(&peer_resume, payload, sizeof(peer_resume));
 		}
 	} else if (type == ENOW_PKT_POWER) {
 		if (len == sizeof(struct enow_power_payload) && peer_known &&
@@ -1181,6 +1248,8 @@ int espnow_uart_init(enum app_ble_role role, const char *device_name, ble_uart_r
 		.max_raw_frame = enow_arq_max_raw_frame,
 		.retx_timeout_ms = enow_arq_retx_timeout_ms,
 		.on_give_up = enow_arq_on_give_up,
+		.on_stall = enow_arq_on_stall,
+		.reset_waits = true,
 		.on_rx_data = enow_arq_on_rx_data,
 		.rate_step = enow_arq_rate_step,
 		.max_fec_tier = 2U, /* N=6: ESP-NOW already retries in hardware */

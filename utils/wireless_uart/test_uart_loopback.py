@@ -130,11 +130,21 @@ def _describe_diff(sent: bytes, got: bytes) -> str:
             if pos >= 0 and (found is None or max(pos - i, b) < max(found)):
                 found = (pos - i, b)
         if found is None:
+            # A longer extra piece, such as a packet that was delivered twice
+            for a in range(0, 65):
+                probe = sent[i + a : i + a + 16]
+                if len(probe) < 16:
+                    break
+                pos = got.find(probe, j, j + 65536)
+                if pos >= 0:
+                    found = (a, pos - j)
+                    break
+        if found is None:
             break
         a, b = found
         n_places += 1
         if len(places) < 5:
-            what = f"{a} lost" if b == 0 else f"{a} sent/{b} received differ"
+            what = f"{a} lost" if b == 0 else f"{b} extra" if a == 0 else f"{a} sent/{b} received differ"
             places.append(f"@{i}: {what}")
         corrupted += min(a, b)
         lost += max(0, a - b)
