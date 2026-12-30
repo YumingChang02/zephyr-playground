@@ -60,6 +60,9 @@ H1 `VCC` can also be set in the wheel menu.
 - The battery warning is at 15 %. Below 3.0 V without USB the board turns off.
 - **If the charger does not answer, it may charge at its own default of 2.04 A.** The LCD shows `CHARGER NOT ANSWERING`: unplug USB if you use a single small cell.
 
+## Transmit Power
+As on the S3-GEEK, ESP-NOW connects at 20 dBm and then uses only the power the other board needs. `wuart power <2..20>` fixes the power and `wuart power auto` (the default) goes back; both are saved. `wuart status` shows the current power and how well the other board hears this one (`peer_rssi`). Both boards need firmware with this feature, otherwise they stay at 20 dBm. The limits were measured on the S3-GEEK, not on this board.
+
 ## Differences from the Guide
 - The guide's code is for ESP-IDF; this is Zephyr. Register values and timings are the same.
 - The LCD backlight is on or off, without dimming.

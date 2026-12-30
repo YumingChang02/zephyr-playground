@@ -19,6 +19,7 @@ LOG_MODULE_REGISTER(wuart_arq, LOG_LEVEL_INF);
 #define WUART_FEC_FLUSH_MS 20U
 #define WUART_MAX_RETRIES 30U
 #define WUART_DUP_ACK_THRESH 3U
+#define WUART_STALL_RETRIES 5U
 #define WUART_RESET_WAIT_MS 50
 #define WUART_ADAPT_DOWN_COOLDOWN_MS 10000
 #define WUART_ADAPT_UP_COOLDOWN_MS 30000
@@ -302,6 +303,7 @@ static void retx_work_handler(struct k_work *work)
 	uint16_t copy_seq = 0;
 	bool has_pending = false;
 	bool give_up = false;
+	bool stalled = false;
 
 	if (!link_is_ready()) {
 		return;
@@ -325,6 +327,7 @@ static void retx_work_handler(struct k_work *work)
 		}
 
 		s->retries++;
+		stalled = (s->retries % WUART_STALL_RETRIES) == 0U;
 		tx_retx_total++;
 		copy_seq = s->seq;
 		copy_len = s->len;
@@ -378,6 +381,9 @@ static void retx_work_handler(struct k_work *work)
 			wuart_arq_reset();
 		}
 		return;
+	}
+	if (stalled && arq_ops.on_stall) {
+		arq_ops.on_stall();
 	}
 
 	if (has_pending && link_is_ready()) {

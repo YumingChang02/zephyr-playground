@@ -23,6 +23,8 @@ struct wuart_arq_ops {
 	size_t (*max_raw_frame)(void);
 	uint32_t (*retx_timeout_ms)(void);
 	void (*on_give_up)(void); /* must restart the link and call wuart_arq_reset() */
+	/* Optional: the oldest packet keeps failing; called every few resends */
+	void (*on_stall)(void);
 	void (*on_rx_data)(const uint8_t *data, size_t len);
 	/* Optional: move to a slower (or faster) radio rate; false if not appropriate */
 	bool (*rate_step)(bool slower);

@@ -44,6 +44,7 @@ struct app_config_data {
 	bool pin_required;
 	enum app_enow_rate enow_rate;
 	bool ota_open; /* accept updates over an unencrypted link */
+	uint8_t enow_power; /* ESP-NOW transmit power, dBm; 0 = automatic */
 	enum app_h1_vcc h1_vcc; /* at power-up: off or 3.3 V */
 	bool flow_ctrl;
 	uint16_t usb_limit_ma;
