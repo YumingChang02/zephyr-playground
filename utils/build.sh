@@ -15,7 +15,7 @@ board_target() {
 	case "$1" in
 		ESP32-7.15-epaper)     echo esp32c5_devkitc/esp32c5/hpcore ;;
 		ESP32-C5-LCD-147)      echo esp32c5_devkitc/esp32c5/hpcore ;;
-		ESP32-C5-WROOM-1-N8R8) echo esp32c5_devkitc/esp32c5/hpcore ;;
+		ESP32-C5-WROOM-1-N16R8) echo esp32c5_devkitc/esp32c5/hpcore ;;
 		ESP32-C5-Zero)         echo esp32c5_devkitc/esp32c5/hpcore ;;
 		ESP32-C6-LCD-147)      echo esp32c6_lcd_1_47/esp32c6/hpcore ;;
 		ESP32-C6-ePaper-1.54)  echo esp32c6_devkitc/esp32c6/hpcore ;;
